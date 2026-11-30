@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -13,6 +14,7 @@ from octop_harness.middleware.grounding import (
     NO_EVIDENCE_NOTICE,
     STALE_READ_NOTICE,
     GroundingMiddleware,
+    _normalize_path,
 )
 
 
@@ -119,6 +121,64 @@ async def test_path_spellings_share_one_ledger_entry() -> None:
     written = await _call(middleware, _request("write_file", "ok"))
 
     assert "stale" in str(written.content)
+
+
+@pytest.mark.parametrize(
+    ("case_insensitive", "shares_key"),
+    [(False, False), (True, True)],
+)
+def test_normalize_path_case_semantics(case_insensitive: bool, shares_key: bool) -> None:
+    report = _normalize_path("Report.md", case_insensitive=case_insensitive)
+    lower = _normalize_path("report.md", case_insensitive=case_insensitive)
+
+    assert (report == lower) is shares_key
+
+
+def test_normalize_path_unifies_separators_within_each_case_semantics() -> None:
+    assert _normalize_path("dir\\Report.md", case_insensitive=True) == _normalize_path(
+        "/dir/report.md", case_insensitive=True
+    )
+    assert _normalize_path("dir\\Report.md", case_insensitive=False) != _normalize_path(
+        "/dir/report.md", case_insensitive=False
+    )
+
+
+def test_normalize_path_default_case_semantics_follow_host_platform() -> None:
+    same = _normalize_path("Report.md") == _normalize_path("report.md")
+
+    assert same is (os.name == "nt")
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ("straße.md", "strasse.md"),
+        ("İstanbul.md", "istanbul.md"),
+    ],
+)
+def test_case_insensitive_normalization_does_not_over_fold(left: str, right: str) -> None:
+    # NTFS case-insensitivity is a simple lowercase mapping; these are distinct
+    # files on Windows even though Unicode full casefold would merge them.
+    assert _normalize_path(left, case_insensitive=True) != _normalize_path(right, case_insensitive=True)
+
+
+@pytest.mark.parametrize(
+    ("case_insensitive_paths", "expect_stale"),
+    [(False, False), (True, True)],
+)
+@pytest.mark.asyncio
+async def test_case_semantics_decide_whether_path_case_shares_the_ledger(
+    case_insensitive_paths: bool,
+    expect_stale: bool,
+) -> None:
+    middleware = GroundingMiddleware(case_insensitive_paths=case_insensitive_paths)
+    read = _request("read_file", "old numbers")
+    read.tool_call["args"] = {"file_path": "Report.md"}
+    await _call(middleware, read)
+
+    written = await _call(middleware, _request("write_file", "ok"))
+
+    assert ("stale" in str(written.content)) is expect_stale
 
 
 @pytest.mark.asyncio

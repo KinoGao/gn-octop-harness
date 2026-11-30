@@ -48,6 +48,7 @@ from octop_harness.middleware.memory_recall import (
     has_recall_snapshot,
     replay_recall_snapshots,
     stamp_recall_snapshot,
+    visible_prior_messages,
 )
 from octop_harness.middleware.turn_note import is_synthetic_human_message
 
@@ -502,6 +503,7 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
                     messages[-1],
                     runtime,
                     messages=messages,
+                    state=state,
                     manual_context=manual_context or None,
                 )
                 return {"messages": [stamped]}
@@ -689,9 +691,17 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
         runtime: Any,
         *,
         messages: list[BaseMessage] | None = None,
+        state: Any = None,
         manual_context: dict[str, str] | None = None,
     ) -> HumanMessage:
-        """Freeze success, empty recall, maintenance skip, or failure for this turn."""
+        """Freeze success, empty recall, maintenance skip, or failure for this turn.
+
+        Dedupe only trusts prior snapshots the model will still see: after
+        Deepagents summarization, raw state keeps compacted messages that are
+        projected out of the request, so their older recalled lines must not
+        suppress a hit the current request needs. If visibility cannot be
+        established, the hit is kept (a duplicate beats a lost fact).
+        """
         rendered = ""
         try:
             query = build_recall_query(messages) if messages else _stringify_content(message.content).strip()
@@ -708,7 +718,13 @@ class MemoryMiddleware(AgentMiddleware[Any, Any]):
                 )
                 raw_rendered = getattr(result, "rendered", None) or ""
                 prior = messages[:-1] if messages and len(messages) > 1 else []
-                rendered = deduplicate_recalled_text(raw_rendered, prior) if raw_rendered else ""
+                visible_prior = visible_prior_messages(prior, state)
+                if raw_rendered:
+                    rendered = (
+                        raw_rendered
+                        if visible_prior is None
+                        else deduplicate_recalled_text(raw_rendered, visible_prior)
+                    )
                 logger.debug(
                     "memory.trigger recall_inject thread=%s session=%s query_chars=%d query_sha256=%s limit=%d hit=%s",
                     thread_id,

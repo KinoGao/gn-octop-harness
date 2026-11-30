@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, cast
 
 from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage
@@ -19,6 +19,11 @@ from langchain_core.messages.utils import MessageLikeRepresentation, convert_to_
 from octop_harness.middleware.turn_note import is_synthetic_human_message
 
 RECALL_SNAPSHOT_KEY = "_octop_memory_recall"
+# Deepagents stores the latest compaction event in this private state field
+# (``deepagents.middleware.summarization.SUMMARIZATION_EVENT_KEY``). Raw
+# state keeps every message; the model only sees the summary plus the tail
+# from ``cutoff_index`` onward.
+SUMMARIZATION_EVENT_KEY = "_summarization_event"
 _CONTEXT_PREFIX_BUDGET = 240
 _ANAPHORA_ZH_RE = re.compile(r"(上次|那个|这个|刚才|继续|照旧|老样子|上面说|前面说|按之前|之前的|之前说|同样|它|他|她)")
 _ANAPHORA_EN_RE = re.compile(
@@ -99,6 +104,51 @@ def _normalized_recall_line(line: str) -> str:
 
 def _is_structural_line(stripped: str) -> bool:
     return not stripped or stripped.startswith("#") or set(stripped) <= {"-", "=", "*"}
+
+
+def _summarization_cutoff_index(messages: Sequence[BaseMessage], event: Mapping[str, Any]) -> int | None:
+    """Resolve a Deepagents summarization event to its cutoff in ``messages``.
+
+    Mirrors ``deepagents``' resolution order: ``cutoff_message_id`` wins while
+    that message is still present, otherwise the stored ``cutoff_index``.
+    """
+    cutoff_id = event.get("cutoff_message_id")
+    if isinstance(cutoff_id, str) and cutoff_id:
+        for index, message in enumerate(messages):
+            if message.id == cutoff_id:
+                return index
+    cutoff = event.get("cutoff_index")
+    # ``bool`` is an ``int`` subclass; do not treat it as a valid index.
+    if isinstance(cutoff, int) and not isinstance(cutoff, bool):
+        return cutoff
+    return None
+
+
+def visible_prior_messages(messages: Sequence[BaseMessage], state: Any) -> Sequence[BaseMessage] | None:
+    """Return ``messages`` that the model will still see in this request.
+
+    ``messages`` is the raw state list (or a prefix of it). When Deepagents
+    summarization has run, only messages from the event's cutoff onward reach
+    the model; earlier recall snapshots survive in state but are invisible, so
+    they must not suppress fresh hits. Without an event ``messages`` is
+    returned unchanged (and uncopied).
+
+    Returns ``None`` when an event exists but its cutoff cannot be resolved:
+    visibility is unknown, so callers must keep every recalled line.
+    """
+    if isinstance(state, Mapping):
+        event = state.get(SUMMARIZATION_EVENT_KEY)
+    else:
+        event = getattr(state, SUMMARIZATION_EVENT_KEY, None)
+    if event is None:
+        return messages
+    if not isinstance(event, Mapping):
+        return None
+    cutoff = _summarization_cutoff_index(messages, event)
+    if cutoff is None or cutoff < 0:
+        return None
+    # Like the summarizer, an out-of-range cutoff leaves no raw message visible.
+    return messages[cutoff:]
 
 
 def deduplicate_recalled_text(rendered: str, prior_messages: Sequence[BaseMessage]) -> str:

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import posixpath
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
@@ -63,9 +64,22 @@ _MAX_TRACKED_THREADS = 2048
 _DEFAULT_THREAD_KEY = "_default"
 
 
-def _normalize_path(path: str) -> str:
-    """Collapse the path spellings one file can arrive under."""
-    return posixpath.normpath(path.strip().replace("\\", "/")).lstrip("/")
+def _normalize_path(path: str, *, case_insensitive: bool | None = None) -> str:
+    """Collapse the path spellings one file can arrive under.
+
+    ``case_insensitive`` mirrors the target filesystem semantics: Windows paths
+    are case-insensitive, so ``Report.md`` and ``report.md`` share one ledger
+    entry there; POSIX paths stay case-sensitive. ``None`` follows the host
+    platform.
+
+    Folding uses simple ``str.lower()``, matching NTFS case-insensitivity:
+    ``casefold()`` would additionally merge distinct Windows filenames such as
+    ``straße`` / ``strasse`` and ``İ`` / ``i``.
+    """
+    key = posixpath.normpath(path.strip().replace("\\", "/")).lstrip("/")
+    if case_insensitive is None:
+        case_insensitive = os.name == "nt"
+    return key.lower() if case_insensitive else key
 
 
 def _content_text(content: Any) -> str:
@@ -128,8 +142,9 @@ def _thread_key(request: ToolCallRequest) -> str:
 class GroundingMiddleware(AgentMiddleware[Any, Any]):
     """Annotate tool results that invalidate earlier context or carry no evidence."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, case_insensitive_paths: bool | None = None) -> None:
         super().__init__()
+        self._case_insensitive_paths = os.name == "nt" if case_insensitive_paths is None else case_insensitive_paths
         self._lock = RLock()
         self._read_paths_by_thread: OrderedDict[str, list[str]] = OrderedDict()
 
@@ -220,7 +235,7 @@ class GroundingMiddleware(AgentMiddleware[Any, Any]):
         path = _path_from_tool_args(tool_name, params)
         if path is None or result.status == "error":
             return []
-        key = _normalize_path(path)
+        key = _normalize_path(path, case_insensitive=self._case_insensitive_paths)
 
         with self._lock:
             ledger = self._read_paths_by_thread.get(thread_key)

@@ -224,6 +224,10 @@ class HarnessAgent:
         self._context_usage_mw: ContextUsageMiddleware | None = None
         self._summarization_mw: Any | None = None
         self._compact_tool_mw: DeferredSummarizationToolMiddleware | None = None
+        # Fork subagents inherit the parent middleware stack, so each one with an
+        # explicit model gets its own compact tool; (declarative index, model,
+        # middleware) is bound to the summarization instance built for it.
+        self._fork_compact_bindings: list[tuple[int, Any, DeferredSummarizationToolMiddleware]] = []
 
         self._init_graph()
         self._init_protocols()
@@ -1869,8 +1873,11 @@ class HarnessAgent:
 
         cfg = self._config
         config_specs = list(cfg.subagents or [])
+        specs: list[Any]
         if not cfg.subagents_auto_load:
-            return [dict(spec) for spec in config_specs]
+            specs = [dict(spec) for spec in config_specs]
+            self._fork_compact_bindings = self._install_fork_compact_tools(specs)
+            return specs
         loaded = load_subagents_from_workspace(
             self._workspace,
             subagents_path=cfg.subagents_path,
@@ -1925,7 +1932,44 @@ class HarnessAgent:
                         ),
                     )
                     spec["middleware"] = existing_mw
+        self._fork_compact_bindings = self._install_fork_compact_tools(specs)
         return specs
+
+    def _install_fork_compact_tools(
+        self, specs: list[Any]
+    ) -> list[tuple[int, Any, DeferredSummarizationToolMiddleware]]:
+        """Give each fork subagent with an explicit model its own compact tool.
+
+        A fork inherits the parent's middleware by name, including the parent's
+        ``DeferredSummarizationToolMiddleware``. Left shared, its
+        ``compact_conversation`` tool would gate manual compaction with the
+        parent model's context budget while the fork's own summarization
+        middleware uses the fork model's budget. Record the position and model
+        of the summarization instance deepagents will build for the fork so
+        ``_build_graph`` can bind the fork-local tool to it.
+        """
+        if self._compact_tool_mw is None:
+            return []
+        bindings: list[tuple[int, Any, DeferredSummarizationToolMiddleware]] = []
+        index = 0
+        for spec in specs:
+            if "graph_id" in spec or "runnable" in spec:
+                continue
+            if spec.get("mode") == "fork" and spec.get("model") is not None:
+                compact_mw = DeferredSummarizationToolMiddleware()
+                # Replace the inherited/previous build's instance by name so a
+                # graph rebuild does not accumulate stale compact middleware.
+                chain = [
+                    mw
+                    for mw in (spec.get("middleware") or [])
+                    if not isinstance(mw, DeferredSummarizationToolMiddleware)
+                ]
+                chain.append(compact_mw)
+                spec["middleware"] = chain
+                model = spec.get("model")
+                bindings.append((index, None if isinstance(model, str) else model, compact_mw))
+            index += 1
+        return bindings
 
     def _build_graph(
         self,
@@ -2050,7 +2094,28 @@ class HarnessAgent:
             self._summarization_mw = captured[-1]
             if self._compact_tool_mw is not None:
                 self._compact_tool_mw.bind(self._summarization_mw)
+            self._bind_fork_compact_tools(captured)
         return graph
+
+    def _bind_fork_compact_tools(self, captured: list[Any]) -> None:
+        """Bind each fork's compact tool to the summarization built for its model.
+
+        ``captured`` holds one instance per declarative subagent (in spec
+        order), then the general-purpose subagent (when auto-added), then the
+        main agent. Positional binding is checked against the recorded model
+        identity when available so a factory-call drift cannot bind a fork to
+        another subagent's budget.
+        """
+        subagent_captures = captured[:-1]
+        for index, model, compact_mw in self._fork_compact_bindings:
+            target = captured[index] if index < len(subagent_captures) else None
+            if model is not None and (target is None or getattr(target, "model", None) is not model):
+                target = next(
+                    (cap for cap in subagent_captures if getattr(cap, "model", None) is model),
+                    None,
+                )
+            if target is not None:
+                compact_mw.bind(target)
 
     def _build_seed_model(self) -> Any:
         """Build the *initial* model bound at graph compile time.
@@ -2137,7 +2202,7 @@ class HarnessAgent:
         conn: Any = getattr(self, "_checkpointer_conn", None)
         if conn is None:
             return
-        _sync_close_sqlite_connection(conn)
+        _sync_close_sqlite_connection(conn, owner=self)
         self._checkpointer_conn = None
 
     async def _release_checkpointer_async(self) -> None:
@@ -2145,7 +2210,7 @@ class HarnessAgent:
         conn: Any = getattr(self, "_checkpointer_conn", None)
         if conn is None:
             return
-        await _async_close_sqlite_connection(conn)
+        await _async_close_sqlite_connection(conn, owner=self)
         self._checkpointer_conn = None
 
     # ------------------------------------------------------------------
@@ -2174,15 +2239,74 @@ class HarnessAgent:
         return proto
 
 
-async def _async_close_sqlite_connection(conn: Any) -> None:
+async def _async_close_sqlite_connection(conn: Any, *, owner: Any | None = None) -> None:
     """Close an ``aiosqlite.Connection`` via its async API, with sync fallback."""
     try:
         await conn.close()
     except DEFENSIVE_OP_ERRORS:  # pragma: no cover - defensive shutdown
-        _sync_close_sqlite_connection(conn)
+        _sync_close_sqlite_connection(conn, owner=owner)
 
 
-def _sync_close_sqlite_connection(conn: Any) -> None:
+_AIOSQLITE_CLOSE_TIMEOUT = 5.0
+
+
+def _aiosqlite_stop_sentinel() -> Any:
+    """Return aiosqlite's worker-stop sentinel, or ``None`` when unavailable."""
+    try:
+        from aiosqlite.core import _STOP_RUNNING_SENTINEL
+    except Exception:  # pragma: no cover - private symbol, guarded
+        return None
+    return _STOP_RUNNING_SENTINEL
+
+
+def _stop_aiosqlite_worker(conn: Any) -> None:
+    """Ask an aiosqlite worker thread to stop without touching an event loop.
+
+    ``Connection.stop()`` creates an asyncio future on the loop current at call
+    time and the worker resolves it via ``call_soon_threadsafe``. Sync teardown
+    runs with no running loop, and the stored loop may already be closed — the
+    worker then raises ``RuntimeError: Event loop is closed`` while reporting
+    back. Queueing the same stop function with no future keeps this handshake
+    loop-free, so a closed loop cannot turn into a worker-side exception.
+    """
+    tx = getattr(conn, "_tx", None)
+    put = getattr(tx, "put_nowait", None)
+    sentinel = _aiosqlite_stop_sentinel()
+    if callable(put) and sentinel is not None:
+
+        def _close_and_stop() -> Any:
+            raw = getattr(conn, "_connection", None)
+            if raw is not None:
+                with contextlib.suppress(Exception):
+                    raw.close()
+            with contextlib.suppress(Exception):
+                conn._connection = None
+            return sentinel
+
+        with contextlib.suppress(Exception):
+            conn._running = False
+        put((None, _close_and_stop))
+        return
+
+    # Fallback for aiosqlite builds without the private sentinel: use the
+    # public API only when the loop it would capture is still open.
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        try:
+            loop = asyncio.get_event_loop_policy().get_event_loop()
+        except Exception:  # pragma: no cover - no current event loop
+            loop = None
+    if loop is None or loop.is_closed():  # pragma: no cover - closed-loop fallback
+        logger.warning("aiosqlite worker for %r cannot be stopped safely: no open event loop", conn)
+        return
+    stop_fn = getattr(conn, "stop", None)
+    if callable(stop_fn):
+        with contextlib.suppress(Exception):
+            stop_fn()
+
+
+def _sync_close_sqlite_connection(conn: Any, *, owner: Any | None = None) -> None:
     """Close an ``aiosqlite.Connection`` synchronously for agent teardown.
 
     ``aiosqlite.Connection.close()`` is async. During pytest teardown (or any
@@ -2191,21 +2315,32 @@ def _sync_close_sqlite_connection(conn: Any) -> None:
     ``ResourceWarning`` under pytest's strict unraisable hook. Closing the
     private ``_connection`` first is safe: checkpoint writes are committed per
     step, and ``close()`` is idempotent.
+
+    The worker thread hands its stop result back through the event loop that
+    ``stop()`` captured. Join it before returning so it cannot report into a
+    loop the caller is about to close (``Event loop is closed`` raised from the
+    worker shows up as an unrelated pytest unraisable in a later test). A worker
+    that outlives the bounded join is reported, not hidden.
     """
     raw = getattr(conn, "_connection", None)
     if raw is not None:
         with contextlib.suppress(Exception):
             raw.close()
-    stop_fn = getattr(conn, "stop", None)
-    if callable(stop_fn):
+    thread = getattr(conn, "_thread", None)
+    if thread is not None and thread.is_alive():
+        _stop_aiosqlite_worker(conn)
         with contextlib.suppress(Exception):
-            fut = stop_fn()
-            if fut is not None:
-                try:
-                    asyncio.get_running_loop()
-                except RuntimeError:
-                    with contextlib.suppress(Exception):
-                        asyncio.run(fut)
+            thread.join(timeout=_AIOSQLITE_CLOSE_TIMEOUT)
+        if thread.is_alive():
+            logger.warning(
+                "aiosqlite worker %r (ident=%s) did not exit within %.1fs during close "
+                "(agent_id=%r, agent_name=%r); it may report into a closed event loop",
+                getattr(thread, "name", "<unnamed>"),
+                getattr(thread, "ident", None),
+                _AIOSQLITE_CLOSE_TIMEOUT,
+                getattr(owner, "_agent_id", None),
+                getattr(getattr(owner, "_config", None), "name", None),
+            )
     if raw is None:
         try:
             asyncio.get_running_loop()

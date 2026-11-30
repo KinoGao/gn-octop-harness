@@ -22,21 +22,28 @@ first and last; a plain prefix cut hides the failure message that usually sits
 at the end.
 
 With ``spill_dir`` set, the untouched text is written to
-``{spill_dir}/{tool}-{call}.txt`` through the workspace backend and the marker
-names that path, so the model can ``read_file`` the part it actually needs
-instead of guessing.
+``{spill_dir}/{readable}-{hash}.txt`` through the workspace backend and the
+marker names that path, so the model can ``read_file`` the part it actually
+needs instead of guessing. *readable* starts with the LangGraph ``thread_id``
+when one is in the run config; *hash* covers the complete thread id, middleware
+instance, tool name and ``tool_call_id``, so the same ``tool_call_id`` in two
+threads (or two middleware instances) cannot overwrite the other spill.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 import logging
-from collections.abc import Awaitable, Callable
+import uuid
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, Literal
 
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
+from langgraph.config import get_config
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
@@ -56,6 +63,19 @@ _OMISSION_TEMPLATE = (
     "output truncated by the harness; re-run with a narrower command, or "
     "{reread} ...\n\n"
 )
+# Fallback for budgets too small for the full marker. It still names the
+# omission, so a tight budget cannot silently pass off a cut result as whole.
+_COMPACT_OMISSION_TEMPLATE = "\n[... {omitted_chars} chars, ~{omitted_tokens} tokens omitted{spill} ...]\n"
+# Last marker tried before a hard cut. It never names a spill path, so trimming
+# it can never leave a half-written path that does not exist.
+_MINIMAL_MARKER = "\n[... omitted ...]\n"
+# Summary for a run of zero-budget text blocks; the spill suffix is only
+# appended when the complete path fits in the reserved budget.
+_SUMMARY_TEMPLATE = "\n[... {blocks} blocks, ~{tokens} tokens omitted{spill} ...]\n"
+# Spill names keep a readable prefix plus a hash of the complete identity, so a
+# long tool name cannot truncate the call id away.
+_SPILL_HASH_CHARS = 12
+_SPILL_READABLE_CHARS = 48
 
 
 def validate_spill_dir(value: str) -> str:
@@ -98,6 +118,9 @@ class ToolResultBudgetMiddleware(AgentMiddleware[Any, Any]):
         self._max_tokens = max_tokens
         self._spill_dir = validate_spill_dir(spill_dir)
         self._workspace = workspace
+        # Part of every spill identity (and the readable prefix when the run
+        # has no thread_id), so two middleware instances never share a path.
+        self._spill_instance = f"m{uuid.uuid4().hex[:10]}"
 
     def wrap_tool_call(
         self,
@@ -230,12 +253,13 @@ class ToolResultBudgetMiddleware(AgentMiddleware[Any, Any]):
             )
             return result.model_copy(update={"content": truncated})
         if isinstance(content, list):
-            plan = _plan_list_truncation(content, self._max_tokens)
+            plan, zero, planned_spill, reserve = self._list_plan(content, tool_name=tool_name, call_id=call_id)
             if not plan:
                 return result
             new_content = list(content)
-            for part_idx, (idx, text, original_tokens, block_budget) in enumerate(plan):
-                suffix = f"-part{part_idx}" if len(plan) > 1 else ""
+            active = [entry for entry in plan if entry[3] > 0]
+            for part_idx, (idx, text, original_tokens, block_budget) in enumerate(active):
+                suffix = f"-part{part_idx}" if len(active) > 1 else ""
                 spill_path = self._spill(text, tool_name=tool_name, call_id=call_id, suffix=suffix)
                 truncated = self._truncate_and_log(
                     text,
@@ -246,6 +270,14 @@ class ToolResultBudgetMiddleware(AgentMiddleware[Any, Any]):
                 )
                 block = new_content[idx]
                 new_content[idx] = {**block, "text": truncated} if isinstance(block, dict) else truncated
+            if zero:
+                merged = "\n\n".join(text for _, text, _ in zero)
+                spill_path = (
+                    self._spill(merged, tool_name=tool_name, call_id=call_id, suffix="-omitted")
+                    if planned_spill is not None
+                    else None
+                )
+                self._apply_zero_blocks(new_content, zero, spill_path, reserve)
             return result.model_copy(update={"content": new_content})
         return result
 
@@ -268,12 +300,13 @@ class ToolResultBudgetMiddleware(AgentMiddleware[Any, Any]):
             )
             return result.model_copy(update={"content": truncated})
         if isinstance(content, list):
-            plan = _plan_list_truncation(content, self._max_tokens)
+            plan, zero, planned_spill, reserve = self._list_plan(content, tool_name=tool_name, call_id=call_id)
             if not plan:
                 return result
             new_content = list(content)
-            for part_idx, (idx, text, original_tokens, block_budget) in enumerate(plan):
-                suffix = f"-part{part_idx}" if len(plan) > 1 else ""
+            active = [entry for entry in plan if entry[3] > 0]
+            for part_idx, (idx, text, original_tokens, block_budget) in enumerate(active):
+                suffix = f"-part{part_idx}" if len(active) > 1 else ""
                 spill_path = await self._aspill(text, tool_name=tool_name, call_id=call_id, suffix=suffix)
                 truncated = self._truncate_and_log(
                     text,
@@ -284,6 +317,14 @@ class ToolResultBudgetMiddleware(AgentMiddleware[Any, Any]):
                 )
                 block = new_content[idx]
                 new_content[idx] = {**block, "text": truncated} if isinstance(block, dict) else truncated
+            if zero:
+                merged = "\n\n".join(text for _, text, _ in zero)
+                spill_path = (
+                    await self._aspill(merged, tool_name=tool_name, call_id=call_id, suffix="-omitted")
+                    if planned_spill is not None
+                    else None
+                )
+                self._apply_zero_blocks(new_content, zero, spill_path, reserve)
             return result.model_copy(update={"content": new_content})
         return result
 
@@ -313,10 +354,78 @@ class ToolResultBudgetMiddleware(AgentMiddleware[Any, Any]):
         )
         return truncated
 
+    def _list_plan(
+        self,
+        content: list[Any],
+        *,
+        tool_name: str,
+        call_id: str,
+    ) -> tuple[list[tuple[int, str, int, int]], list[tuple[int, str, int]], str | None, int]:
+        """Plan list truncation, reserving tokens for a zero-budget summary marker.
+
+        Returns ``(plan, zero_budget_blocks, planned_spill_path, reserved_tokens)``.
+        The reservation shrinks the budget handed to the per-block allocation, so
+        the summary marker plus the truncated blocks still fit ``max_tokens``.
+        """
+        planned_spill = (
+            self._spill_path(tool_name=tool_name, call_id=call_id, suffix="-omitted")
+            if self._spill_dir and self._workspace is not None
+            else None
+        )
+        plan = _plan_list_truncation(content, self._max_tokens)
+        zero = [(idx, text, tok) for idx, text, tok, budget in plan if budget <= 0]
+        if not zero:
+            return plan, [], None, 0
+        reserve = 0
+        for _ in range(4):
+            marker = _summary_marker(len(zero), sum(tok for _, _, tok in zero), planned_spill, self._max_tokens)
+            needed = estimate_tokens(marker)
+            if needed <= reserve:
+                break
+            reserve = min(needed, self._max_tokens)
+            plan = _plan_list_truncation(content, self._max_tokens - reserve)
+            zero = [(idx, text, tok) for idx, text, tok, budget in plan if budget <= 0]
+        return plan, zero, planned_spill, reserve
+
+    @staticmethod
+    def _apply_zero_blocks(
+        new_content: list[Any],
+        zero: list[tuple[int, str, int]],
+        spill_path: str | None,
+        reserve: int,
+    ) -> None:
+        """Clear zero-budget blocks, keeping one short summary marker in the first."""
+        marker = _summary_marker(len(zero), sum(tok for _, _, tok in zero), spill_path, reserve)
+        carrier = zero[0][0]
+        for idx, _, _ in zero:
+            block = new_content[idx]
+            text = marker if idx == carrier else ""
+            new_content[idx] = {**block, "text": text} if isinstance(block, dict) else text
+
+    def _spill_thread_id(self) -> str:
+        """Raw LangGraph thread id for this run, or ``""`` outside a run context."""
+        try:
+            config = get_config()
+        except RuntimeError:  # called outside a runnable context (e.g. direct unit call)
+            return ""
+        configurable = config.get("configurable")
+        if isinstance(configurable, Mapping):
+            thread_id = configurable.get("thread_id")
+            if thread_id is not None:
+                return str(thread_id)
+        return ""
+
     def _spill_path(self, *, tool_name: str, call_id: str, suffix: str = "") -> str:
-        raw = f"{tool_name}-{call_id}" if call_id else tool_name
-        stem = _safe_stem(f"{raw}{suffix}" if suffix else raw)
-        return f"{self._spill_dir}/{stem}.txt"
+        thread_id = self._spill_thread_id()
+        # Hash the complete identity: sanitizing different thread ids (or tool
+        # names) can produce the same readable prefix, and the prefix is capped
+        # so a long tool name cannot push the call id off the end.
+        identity = json.dumps([thread_id, self._spill_instance, tool_name, call_id, suffix])
+        digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:_SPILL_HASH_CHARS]
+        scope = f"t{thread_id}" if thread_id else self._spill_instance
+        raw = f"{scope}-{tool_name}-{call_id}" if call_id else f"{scope}-{tool_name}"
+        readable = _safe_stem(f"{raw}{suffix}")[:_SPILL_READABLE_CHARS].strip("-._")
+        return f"{self._spill_dir}/{readable or 'tool-output'}-{digest}.txt"
 
     def _spill(self, text: str, *, tool_name: str, call_id: str, suffix: str = "") -> str | None:
         """Persist the full result and return its workspace path, or ``None``."""
@@ -348,7 +457,14 @@ class ToolResultBudgetMiddleware(AgentMiddleware[Any, Any]):
 
 
 def _plan_list_truncation(content: list[Any], max_tokens: int) -> list[tuple[int, str, int, int]]:
-    """Return ``(index, text, original_tokens, block_budget)`` for oversized text blocks."""
+    """Return ``(index, text, original_tokens, block_budget)`` for text blocks to cut.
+
+    The budget is allocated from the **total** text payload, not per block:
+    blocks no larger than an equal share stay whole, and the rest split what is
+    left in proportion to their size. The allocations sum to at most
+    *max_tokens*, so keeping every block under a per-block fair share can never
+    let the list as a whole exceed the budget.
+    """
     entries: list[tuple[int, str, int]] = []
     for idx, block in enumerate(content):
         if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
@@ -361,15 +477,48 @@ def _plan_list_truncation(content: list[Any], max_tokens: int) -> list[tuple[int
     total_tokens = sum(tok for _, _, tok in entries)
     if total_tokens <= max_tokens:
         return []
-    fair_share = max(1, max_tokens // len(entries))
-    kept_tokens = sum(tok for _, _, tok in entries if tok <= fair_share)
-    oversized = [(idx, text, tok) for idx, text, tok in entries if tok > fair_share]
-    remaining_budget = max(1, max_tokens - kept_tokens)
-    oversized_total = sum(tok for _, _, tok in oversized)
-    if len(oversized) == 1:
-        idx, text, tok = oversized[0]
-        return [(idx, text, tok, remaining_budget)]
-    return [(idx, text, tok, max(1, int(remaining_budget * tok / oversized_total))) for idx, text, tok in oversized]
+    fair_share = max_tokens / len(entries)
+    small = [(idx, text, tok) for idx, text, tok in entries if tok <= fair_share]
+    large = [(idx, text, tok) for idx, text, tok in entries if tok > fair_share]
+    kept_tokens = sum(tok for _, _, tok in small)
+    # Never negative: every small block is at most an equal share; ``large`` is
+    # non-empty because the integer total exceeds ``max_tokens``.
+    remaining = max_tokens - kept_tokens
+    large_total = sum(tok for _, _, tok in large)
+    raw = [remaining * tok / large_total for _, _, tok in large]
+    allocations = [int(value) for value in raw]
+    leftover = remaining - sum(allocations)
+    # Give the integer remainder to the largest fractional parts; ``sorted`` is
+    # stable, so ties follow content order.
+    order = sorted(range(len(large)), key=lambda i: raw[i] - allocations[i], reverse=True)
+    for i in order[:leftover]:
+        allocations[i] += 1
+    plan: list[tuple[int, str, int, int]] = []
+    for (idx, text, tok), allocation in zip(large, allocations, strict=True):
+        if tok <= allocation:
+            continue  # budget covers it whole; leave the block untouched
+        plan.append((idx, text, tok, allocation))
+    return plan
+
+
+def _summary_marker(blocks: int, tokens: int, spill_path: str | None, limit: int) -> str:
+    """Short marker for zero-budget text blocks that fits *limit* tokens.
+
+    Variants either carry the complete *spill_path* or omit it; the path is
+    never truncated. ``""`` is returned only when *limit* is not positive.
+    """
+    if limit <= 0:
+        return ""
+    candidates: list[str] = []
+    if spill_path:
+        candidates.append(_SUMMARY_TEMPLATE.format(blocks=blocks, tokens=tokens, spill=f"; spill: {spill_path}"))
+    candidates.append(_SUMMARY_TEMPLATE.format(blocks=blocks, tokens=tokens, spill=""))
+    candidates.append(_MINIMAL_MARKER)
+    candidates.append("...")
+    for candidate in candidates:
+        if estimate_tokens(candidate) <= limit:
+            return candidate
+    return ""
 
 
 def _truncate_head_tail(
@@ -383,36 +532,79 @@ def _truncate_head_tail(
     """Keep the head and tail of *text* under *max_tokens*, marker in the middle.
 
     The first slice is a proportional guess; the omission marker itself costs
-    tokens, so shrink and retry until the estimate fits. The loop is bounded
-    because each pass removes 15% of the character budget.
+    tokens, so shrink and retry until the estimate fits. Marker variants that
+    name a spill path are used only when they fit whole, so a truncated result
+    never points at a partial (nonexistent) path; the final hard trim is applied
+    to the path-free minimal marker.
     """
+    if max_tokens <= 0:
+        return ""
     if budget_chars is None:
         budget_chars = int(len(text) * max_tokens * _BUDGET_SAFETY / original_tokens)
-    budget_chars = max(budget_chars, 200)
-    candidate = _assemble(text, budget_chars, original_tokens, spill_path)
-    for _ in range(4):
+    budget_chars = max(budget_chars, 0)
+    candidate = ""
+    for style in ("full", "compact", "minimal"):
+        trial_chars = budget_chars
+        while True:
+            candidate = _assemble(text, trial_chars, original_tokens, spill_path, style=style)
+            if estimate_tokens(candidate) <= max_tokens or trial_chars == 0:
+                break
+            trial_chars = int(trial_chars * 0.85)
         if estimate_tokens(candidate) <= max_tokens:
             return candidate
-        budget_chars = int(budget_chars * 0.85)
-        candidate = _assemble(text, budget_chars, original_tokens, spill_path)
-    return candidate
+    return _hard_trim(candidate, max_tokens)
 
 
-def _assemble(text: str, budget_chars: int, original_tokens: int, spill_path: str | None) -> str:
+def _hard_trim(text: str, max_tokens: int) -> str:
+    """Last-resort character cut so the estimate can never exceed *max_tokens*.
+
+    Callers pass path-free text (the minimal marker), so the cut cannot expose a
+    partial spill path.
+    """
+    if max_tokens <= 0 or not text:
+        return ""
+    estimate = estimate_tokens(text)
+    if estimate <= max_tokens:
+        return text
+    keep = int(len(text) * max_tokens / estimate)
+    while keep > 0 and estimate_tokens(text[:keep]) > max_tokens:
+        keep = int(keep * 0.8)
+    return text[:keep]
+
+
+def _assemble(
+    text: str,
+    budget_chars: int,
+    original_tokens: int,
+    spill_path: str | None,
+    *,
+    style: Literal["full", "compact", "minimal"] = "full",
+) -> str:
     """Slice *text* into head + marker + tail for the given character budget."""
     head_chars = int(budget_chars * HEAD_SHARE)
     tail_chars = budget_chars - head_chars
     head = text[:head_chars]
     tail = text[len(text) - tail_chars :] if tail_chars else ""
-    omitted = text[len(head) : len(text) - len(tail)]
-    spill = f"; full output: {spill_path} (use read_file)" if spill_path else ""
-    reread = f"read_file {spill_path}" if spill_path else "ask again with a smaller range"
-    marker = _OMISSION_TEMPLATE.format(
-        omitted_chars=len(omitted),
-        omitted_tokens=max(1, original_tokens - estimate_tokens(head) - estimate_tokens(tail)),
-        spill=spill,
-        reread=reread,
-    )
+    omitted_chars = max(0, len(text) - len(head) - len(tail))
+    omitted_tokens = max(1, original_tokens - estimate_tokens(head) - estimate_tokens(tail))
+    if style == "full":
+        spill = f"; full output: {spill_path} (use read_file)" if spill_path else ""
+        reread = f"read_file {spill_path}" if spill_path else "ask again with a smaller range"
+        marker = _OMISSION_TEMPLATE.format(
+            omitted_chars=omitted_chars,
+            omitted_tokens=omitted_tokens,
+            spill=spill,
+            reread=reread,
+        )
+    elif style == "compact":
+        spill = f" -> {spill_path}" if spill_path else ""
+        marker = _COMPACT_OMISSION_TEMPLATE.format(
+            omitted_chars=omitted_chars,
+            omitted_tokens=omitted_tokens,
+            spill=spill,
+        )
+    else:
+        marker = _MINIMAL_MARKER
     return f"{head}{marker}{tail}"
 
 

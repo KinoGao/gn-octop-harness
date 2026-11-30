@@ -3,6 +3,16 @@
 Hosts stamp ``configurable["conversation_mode"]`` (``ask`` | ``plan`` | ``craft``).
 Unknown / missing → craft (full tools). Ask/Plan: unknown tools are denied.
 Hosts may add extra read-only names via ``conversation_mode_extra_read_tools``.
+
+The read-only MCP opt-in additionally requires the tool to belong to the
+request's approved MCP set — a bare read-only flag is not enough. Trust order:
+
+1. ``conversation_mode_readonly_mcp_tools`` (exact names; authoritative, also
+   covers ``mcp_use_default``).
+2. ``mcp_servers`` server names with the ``{server}_{tool}`` loader convention.
+3. Compatibility fallback when neither is declared: MCP annotation metadata
+   (``readOnlyHint``) on the tool. This cannot prove the tool was loaded by an
+   MCP server, so hosts that need strict provenance should send (1).
 """
 
 from __future__ import annotations
@@ -31,6 +41,7 @@ ConversationMode = Literal["ask", "plan", "craft"]
 CONFIG_MODE_KEY = "conversation_mode"
 CONFIG_EXTRA_READ_KEY = "conversation_mode_extra_read_tools"
 CONFIG_ALLOW_READONLY_MCP_KEY = "allow_readonly_mcp_in_restricted_modes"
+CONFIG_READONLY_MCP_TOOLS_KEY = "conversation_mode_readonly_mcp_tools"
 
 DEFAULT_CONVERSATION_MODE: ConversationMode = "craft"
 _VALID_MODES: frozenset[str] = frozenset({"ask", "plan", "craft"})
@@ -144,6 +155,95 @@ def _tool_name(tool: BaseTool | dict[str, Any]) -> str:
     return str(getattr(tool, "name", "") or "")
 
 
+def _explicit_readonly_mcp_whitelist(configurable: dict[str, Any] | None) -> frozenset[str] | None:
+    """Exact tool names from the host whitelist; ``None`` when not supplied.
+
+    An empty list is a meaningful "no MCP tool is approved" declaration, not an
+    absent key, so callers must distinguish it from ``None``.
+    """
+    raw = (configurable or {}).get(CONFIG_READONLY_MCP_TOOLS_KEY)
+    if not isinstance(raw, (list, tuple, set, frozenset)):
+        return None
+    return frozenset(str(name).strip() for name in raw if str(name).strip())
+
+
+def readonly_mcp_tools(configurable: dict[str, Any] | None) -> frozenset[str]:
+    """Explicit MCP tool names the host approved for restricted-mode read use."""
+    explicit = _explicit_readonly_mcp_whitelist(configurable)
+    return frozenset() if explicit is None else explicit
+
+
+def _mcp_selection_declared(configurable: dict[str, Any]) -> bool:
+    """True when the request enumerates the MCP tools/servers allowed this turn."""
+    if _explicit_readonly_mcp_whitelist(configurable) is not None:
+        return True
+    return isinstance(configurable.get("mcp_servers"), (list, tuple))
+
+
+def _from_approved_mcp(tool_name: str, configurable: dict[str, Any]) -> bool:
+    """True when *tool_name* belongs to the request's approved MCP selection."""
+    base = _tool_base_name(tool_name)
+    explicit = _explicit_readonly_mcp_whitelist(configurable)
+    if explicit is not None:
+        # A supplied whitelist is authoritative: prefixes do not widen it.
+        return base in explicit or tool_name in explicit
+    servers = configurable.get("mcp_servers")
+    if isinstance(servers, (list, tuple)):
+        for server in servers:
+            server_name = str(server).strip()
+            # ``aload_mcp_tools`` loads MCP tools as ``{server}_{tool}``.
+            if server_name and (base == server_name or base.startswith(f"{server_name}_")):
+                return True
+    return False
+
+
+def _has_mcp_annotation_provenance(tool: Any) -> bool:
+    """True when read-only came from MCP-style ``ToolAnnotations`` fields.
+
+    Tools loaded through ``langchain-mcp-adapters`` carry the MCP annotations
+    payload (``readOnlyHint``) in metadata/extras or as an object attribute.
+    This is a compatibility fallback, not proof of the loading source: a host
+    tool can be built with the same metadata, so strict hosts should send an
+    explicit whitelist (``CONFIG_READONLY_MCP_TOOLS_KEY``) instead.
+    """
+    if tool is None:
+        return False
+    for holder in (getattr(tool, "metadata", None), getattr(tool, "extras", None)):
+        if not isinstance(holder, dict):
+            continue
+        if holder.get("readOnlyHint") is True or holder.get("read_only_hint") is True:
+            return True
+        annotations = holder.get("annotations")
+        if isinstance(annotations, dict) and (
+            annotations.get("readOnlyHint") is True or annotations.get("read_only_hint") is True
+        ):
+            return True
+    annotations_obj = getattr(tool, "annotations", None)
+    if isinstance(annotations_obj, dict):
+        return annotations_obj.get("readOnlyHint") is True or annotations_obj.get("read_only_hint") is True
+    return getattr(annotations_obj, "readOnlyHint", False) is True
+
+
+def _is_approved_readonly_mcp_tool(tool_name: str, tool: Any, configurable: dict[str, Any]) -> bool:
+    """Ask/Plan approval for a read-only MCP tool.
+
+    The opt-in flag alone never approves a tool: it must be read-only and belong
+    to the request's approved MCP set. An explicit whitelist is authoritative;
+    otherwise a ``mcp_servers`` prefix decides. Only when neither is declared
+    does the compatibility fallback accept MCP annotation metadata — that
+    fallback cannot prove MCP provenance and is documented as best-effort.
+    """
+    if not allow_readonly_mcp_tools(configurable):
+        return False
+    if not is_readonly_tool(tool):
+        return False
+    if _from_approved_mcp(tool_name, configurable):
+        return True
+    if _mcp_selection_declared(configurable):
+        return False
+    return _has_mcp_annotation_provenance(tool)
+
+
 def _path_from_args(params: dict[str, Any]) -> str:
     for key in _FS_PATH_KEYS:
         raw = params.get(key)
@@ -215,10 +315,12 @@ def apply_conversation_mode_to_request(request: ModelRequest[Any]) -> ModelReque
     out = request
     if mode != "craft":
         allowed = allowed_tool_names(mode, extra_read=extra_read_tools(configurable))
-        allow_ro = allow_readonly_mcp_tools(configurable)
         tools_in = list(request.tools or [])
         filtered = [
-            t for t in tools_in if _tool_base_name(_tool_name(t)) in allowed or (allow_ro and is_readonly_tool(t))
+            t
+            for t in tools_in
+            if _tool_base_name(_tool_name(t)) in allowed
+            or _is_approved_readonly_mcp_tool(_tool_name(t), t, configurable)
         ]
         if len(filtered) != len(tools_in):
             out = out.override(tools=filtered)
@@ -318,7 +420,7 @@ class ConversationModeMiddleware(AgentMiddleware[Any, Any]):
             args=args,
             mode=mode,
             extra_read=extra_read_tools(configurable),
-            readonly_tool=allow_readonly_mcp_tools(configurable) and is_readonly_tool(request.tool),
+            readonly_tool=_is_approved_readonly_mcp_tool(tool_name, request.tool, configurable),
         )
         if blocked is None:
             return None
@@ -334,6 +436,7 @@ __all__ = [
     "ASK_READ_TOOLS",
     "CONFIG_EXTRA_READ_KEY",
     "CONFIG_MODE_KEY",
+    "CONFIG_READONLY_MCP_TOOLS_KEY",
     "DEFAULT_CONVERSATION_MODE",
     "PLAN_WRITE_TOOLS",
     "ConversationMode",
@@ -344,4 +447,5 @@ __all__ = [
     "is_allowed_plan_path",
     "mode_from_configurable",
     "parse_conversation_mode",
+    "readonly_mcp_tools",
 ]

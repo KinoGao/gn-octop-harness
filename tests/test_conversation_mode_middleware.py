@@ -13,6 +13,7 @@ from langgraph.config import var_child_runnable_config
 from langgraph.prebuilt.tool_node import ToolCallRequest
 
 from octop_harness.middleware.conversation_mode import (
+    CONFIG_READONLY_MCP_TOOLS_KEY,
     ConversationModeMiddleware,
     apply_conversation_mode_to_request,
     is_allowed_plan_path,
@@ -35,6 +36,15 @@ def _tool(name: str) -> StructuredTool:
         func=lambda: "x",
         name=name,
         description=name,
+    )
+
+
+def _tool_with_metadata(name: str, metadata: dict[str, object]) -> StructuredTool:
+    return StructuredTool.from_function(
+        func=lambda: "x",
+        name=name,
+        description=name,
+        metadata=metadata,
     )
 
 
@@ -225,6 +235,29 @@ def test_chat_request_craft_leaves_skills() -> None:
     assert cfg["configurable"]["skills"] == ["demo"]
 
 
+def test_chat_request_stamps_readonly_mcp_whitelist() -> None:
+    cfg = ChatRequest(
+        messages="hi",
+        conversation_mode="ask",
+        mcp_servers=["ding"],
+        allow_readonly_mcp_in_restricted_modes=True,
+        readonly_mcp_tools=["ding_search", "  ", "ding_get"],
+    ).to_runnable_config()
+
+    assert cfg["configurable"][CONFIG_READONLY_MCP_TOOLS_KEY] == ["ding_search", "ding_get"]
+    assert cfg["configurable"]["mcp_servers"] == ["ding"]
+
+
+def test_chat_request_drops_readonly_mcp_whitelist_without_opt_in() -> None:
+    cfg = ChatRequest(
+        messages="hi",
+        conversation_mode="plan",
+        readonly_mcp_tools=["ding_search"],
+    ).to_runnable_config()
+
+    assert CONFIG_READONLY_MCP_TOOLS_KEY not in cfg["configurable"]
+
+
 def test_apply_uses_runtime_config_when_get_config_empty() -> None:
     request = ModelRequest(
         model=MagicMock(),
@@ -239,3 +272,189 @@ def test_apply_uses_runtime_config_when_get_config_empty() -> None:
         out = apply_conversation_mode_to_request(request)
     names = [getattr(t, "name", None) for t in (out.tools or [])]
     assert names == ["read_file"]
+
+
+def _filtered_names(tools: list[StructuredTool], **configurable: object) -> list[str]:
+    request = ModelRequest(model=MagicMock(), messages=[], tools=list(tools))
+    with _configurable(**configurable):
+        out = apply_conversation_mode_to_request(request)
+    return [getattr(t, "name", None) for t in (out.tools or [])]
+
+
+async def _run_tool(
+    mw: ConversationModeMiddleware,
+    tool: StructuredTool,
+    name: str,
+    **configurable: object,
+) -> ToolMessage:
+    request = ToolCallRequest(
+        tool_call={"name": name, "args": {}, "id": "c1", "type": "tool_call"},
+        tool=tool,
+        state={},  # type: ignore[arg-type]
+        runtime=None,  # type: ignore[arg-type]
+    )
+    handler = AsyncMock(return_value=ToolMessage(content="ran", tool_call_id="c1"))
+    with _configurable(**configurable):
+        result = await mw.awrap_tool_call(request, handler)
+    assert isinstance(result, ToolMessage)
+    return result
+
+
+def test_ask_filters_tools_by_readonly_mcp_approval() -> None:
+    tools = [
+        _tool_with_metadata("host_audit", {"read_only": True}),
+        _tool_with_metadata("ding_search", {"readOnlyHint": True}),
+        _tool_with_metadata("other_search", {"readOnlyHint": True}),
+        _tool_with_metadata("ding_write", {}),
+    ]
+
+    names = _filtered_names(
+        tools,
+        conversation_mode="ask",
+        allow_readonly_mcp_in_restricted_modes=True,
+        mcp_servers=["ding"],
+    )
+    assert names == ["ding_search"]
+
+    # Without the explicit opt-in even approved read-only MCP tools are hidden.
+    names = _filtered_names(tools, conversation_mode="ask", mcp_servers=["ding"])
+    assert names == []
+
+
+def test_ask_readonly_mcp_provenance_fallback_without_server_list() -> None:
+    annotated = _tool_with_metadata("ding_search", {"annotations": {"readOnlyHint": True}})
+    bare_flag = _tool_with_metadata("host_audit", {"read_only": True})
+
+    names = _filtered_names(
+        [annotated, bare_flag],
+        conversation_mode="ask",
+        allow_readonly_mcp_in_restricted_modes=True,
+    )
+    assert names == ["ding_search"]
+
+
+def test_ask_explicit_readonly_mcp_tool_names_cover_default_servers() -> None:
+    names = _filtered_names(
+        [
+            _tool_with_metadata("ding_search", {"read_only": True}),
+            _tool_with_metadata("other_search", {"read_only": True}),
+        ],
+        conversation_mode="ask",
+        allow_readonly_mcp_in_restricted_modes=True,
+        mcp_use_default=True,
+        **{CONFIG_READONLY_MCP_TOOLS_KEY: ["ding_search"]},
+    )
+    assert names == ["ding_search"]
+
+
+def test_explicit_readonly_mcp_whitelist_overrides_server_prefix() -> None:
+    # A whitelisted name is allowed even without the server prefix...
+    names = _filtered_names(
+        [_tool_with_metadata("custom_ro", {"read_only": True})],
+        conversation_mode="ask",
+        allow_readonly_mcp_in_restricted_modes=True,
+        mcp_servers=["ding"],
+        **{CONFIG_READONLY_MCP_TOOLS_KEY: ["custom_ro"]},
+    )
+    assert names == ["custom_ro"]
+
+    # ...and a prefix-matching tool outside the whitelist is not.
+    names = _filtered_names(
+        [_tool_with_metadata("ding_search", {"readOnlyHint": True})],
+        conversation_mode="ask",
+        allow_readonly_mcp_in_restricted_modes=True,
+        mcp_servers=["ding"],
+        **{CONFIG_READONLY_MCP_TOOLS_KEY: ["custom_ro"]},
+    )
+    assert names == []
+
+
+def test_empty_readonly_mcp_whitelist_denies_prefix_tools() -> None:
+    names = _filtered_names(
+        [_tool_with_metadata("ding_search", {"readOnlyHint": True})],
+        conversation_mode="ask",
+        allow_readonly_mcp_in_restricted_modes=True,
+        mcp_servers=["ding"],
+        **{CONFIG_READONLY_MCP_TOOLS_KEY: []},
+    )
+    assert names == []
+
+
+@pytest.mark.asyncio
+async def test_explicit_readonly_mcp_whitelist_gates_tool_calls() -> None:
+    mw = ConversationModeMiddleware()
+    configurable: dict[str, object] = {
+        "conversation_mode": "ask",
+        "allow_readonly_mcp_in_restricted_modes": True,
+        "mcp_servers": ["ding"],
+        CONFIG_READONLY_MCP_TOOLS_KEY: ["custom_ro"],
+    }
+
+    blocked = await _run_tool(
+        mw,
+        _tool_with_metadata("ding_search", {"readOnlyHint": True}),
+        "ding_search",
+        **configurable,
+    )
+    assert blocked.status == "error"
+
+    allowed = await _run_tool(
+        mw,
+        _tool_with_metadata("custom_ro", {"read_only": True}),
+        "custom_ro",
+        **configurable,
+    )
+    assert allowed.status != "error"
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "metadata", "mcp_servers", "allowed"),
+    [
+        # Non-MCP read-only tool: the bare flag must not pass the gate.
+        ("host_audit", {"read_only": True}, ["ding"], False),
+        ("host_audit", {"read_only": True}, None, False),
+        # Read-only tool from the request's approved MCP server.
+        ("ding_search", {"readOnlyHint": True}, ["ding"], True),
+        # Read-only MCP tool from an unapproved server.
+        ("other_search", {"readOnlyHint": True}, ["ding"], False),
+        # MCP tool with side effects stays blocked.
+        ("ding_write", {}, ["ding"], False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_ask_readonly_mcp_gate_on_tool_calls(
+    tool_name: str,
+    metadata: dict[str, object],
+    mcp_servers: list[str] | None,
+    allowed: bool,
+) -> None:
+    configurable: dict[str, object] = {
+        "conversation_mode": "ask",
+        "allow_readonly_mcp_in_restricted_modes": True,
+    }
+    if mcp_servers is not None:
+        configurable["mcp_servers"] = mcp_servers
+    result = await _run_tool(
+        ConversationModeMiddleware(),
+        _tool_with_metadata(tool_name, metadata),
+        tool_name,
+        **configurable,
+    )
+
+    assert (result.status != "error") is allowed
+
+
+@pytest.mark.asyncio
+async def test_craft_mode_ignores_readonly_mcp_gate() -> None:
+    tool = _tool_with_metadata("host_audit", {"read_only": True})
+
+    result = await _run_tool(
+        ConversationModeMiddleware(),
+        tool,
+        "host_audit",
+        conversation_mode="craft",
+        allow_readonly_mcp_in_restricted_modes=True,
+        mcp_servers=["ding"],
+    )
+
+    assert result.status != "error"

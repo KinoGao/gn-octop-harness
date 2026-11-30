@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import logging
 import sqlite3
 import warnings
 from collections.abc import AsyncIterator
@@ -81,13 +82,15 @@ class TestSyncCloseSqliteConnection:
         db = tmp_path / "cp.sqlite"
         conn = await aiosqlite.connect(str(db))
         await conn.execute("select 1")
-        assert getattr(conn, "_connection", None) is not None
-
-        _sync_close_sqlite_connection(conn)
         raw = getattr(conn, "_connection", None)
         assert raw is not None
+
+        _sync_close_sqlite_connection(conn)
         with pytest.raises(sqlite3.ProgrammingError):
             raw.execute("select 1")
+        # The helper waits for the aiosqlite worker; it has cleared the proxy.
+        assert getattr(conn, "_connection", None) is None
+        assert conn._thread.is_alive() is False
 
     def test_close_without_connect_is_noop(self, tmp_path: Path) -> None:
         import aiosqlite
@@ -96,6 +99,69 @@ class TestSyncCloseSqliteConnection:
         assert getattr(conn, "_connection", None) is None
         _sync_close_sqlite_connection(conn)
         assert getattr(conn, "_connection", None) is None
+
+    @pytest.mark.asyncio
+    async def test_close_warns_when_worker_outlives_join(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A stuck aiosqlite worker is reported instead of silently abandoned."""
+        import aiosqlite
+
+        conn = await aiosqlite.connect(str(tmp_path / "busy.sqlite"))
+        await conn.execute("select 1")
+        thread = conn._thread
+        real_join, real_is_alive = thread.join, thread.is_alive
+        thread.join = MagicMock(return_value=None)
+        thread.is_alive = MagicMock(return_value=True)
+        try:
+            with caplog.at_level(logging.WARNING, logger="octop_harness.agent"):
+                _sync_close_sqlite_connection(conn)
+        finally:
+            thread.join = real_join
+            thread.is_alive = real_is_alive
+            thread.join(timeout=5.0)
+        assert any("did not exit within 5.0s" in record.getMessage() for record in caplog.records)
+        assert thread.is_alive() is False
+
+    def test_close_omits_stop_future_when_loop_is_closed(self) -> None:
+        """The worker stop must not depend on the current event loop being open."""
+        import asyncio
+        from queue import SimpleQueue
+
+        class _LiveThread:
+            def is_alive(self) -> bool:
+                return True
+
+            def join(self, timeout: float | None = None) -> None:
+                del timeout
+
+        class _Conn:
+            _connection = None
+            _running = True
+            _thread = _LiveThread()
+            _tx = SimpleQueue()
+
+            def stop(self) -> None:
+                raise AssertionError("stop() would capture the closed event loop")
+
+            async def close(self) -> None:
+                return None
+
+        conn = _Conn()
+        closed_loop = asyncio.new_event_loop()
+        closed_loop.close()
+        try:
+            previous = asyncio.get_event_loop_policy().get_event_loop()
+        except Exception:
+            previous = None
+        asyncio.set_event_loop(closed_loop)
+        try:
+            _sync_close_sqlite_connection(conn)
+        finally:
+            asyncio.set_event_loop(previous)
+        future, stop_worker = conn._tx.get_nowait()
+        assert future is None
+        assert stop_worker() is not None
 
 
 class TestHarnessAgentClosePaths:

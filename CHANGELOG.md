@@ -12,6 +12,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 默认安装 `TaskReliabilityMiddleware` 与 `task_checkpoint`：按会话保存目标、阻塞和下一步，压缩或从持久 checkpoint 重建后恢复提示；完成标记校验本轮真实、写后验收证据。限制相同失败调用，不自动重放结果不确定的写操作；提供六场景离线运行时契约评测。
 - 导出 `SnapshotSqliteSaver`：运行检查点仅在内存中处理，每次写入等待宿主持久化确认，支持从宿主快照恢复及连接可用性检查。
 
+### 修复
+
+- 工具结果预算按整条结果的总量分配：多个文本块各自低于均分也不会让整体超预算；极小或零预算不再原样放行超限结果，而是保留紧凑省略标记或硬截断。spill 文件名加入线程（无线程时用中间件实例）作用域，不同线程的同名 `tool_call_id` 不再互相覆盖。
+- 带显式模型的 fork 子代理各自持有 `compact_conversation` 工具，并绑定到该子代理自己的摘要实例；手动压缩按子代理模型的上下文窗口判定，不再误用父图预算。
+- 召回去重只参考压缩后模型仍可见的旧消息；无法确认可见性时保留命中，避免把本轮应注入的回忆当成重复删掉。
+- Ask/Plan 开启只读 MCP 时，工具必须属于本次请求获准的 MCP 集合：新增 `ChatRequest.readonly_mcp_tools` 精确白名单（优先于 `mcp_servers` 服务名前缀），仅带 `read_only` 元数据的非 MCP 工具不再放行。未声明选择时仍保留 MCP 注解（`readOnlyHint`）兼容回退；该回退不校验工具的加载来源。
+- grounding 的读取台账按文件系统大小写语义归一化：Windows 默认简单小写折叠（`str.lower`，不会合并 `straße`/`strasse`、`İ`/`i` 这类 Unicode casefold 才相同的文件名），POSIX 保持大小写敏感；`GroundingMiddleware(case_insensitive_paths=...)` 可显式覆盖。
+- 关闭 agent 时先等待 aiosqlite worker 退出再关闭连接，避免事件循环关闭后 worker 回传导致 `Event loop is closed`。
+
 ## [1.0.11] - 2026-11-17
 
 ### 新增

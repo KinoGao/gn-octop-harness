@@ -47,6 +47,14 @@ class ChatRequest:
             disables all skills). ``None`` (default) leaves the full skill set.
         conversation_mode: Optional turn permission mode (``ask`` / ``plan`` /
             ``craft``). Ask/Plan force ``skills=[]`` and hide MCP tools.
+        allow_readonly_mcp_in_restricted_modes: When ``True``, Ask/Plan may use
+            read-only MCP tools. Each tool must also belong to the request's
+            approved MCP set — a bare ``read_only`` flag is not enough.
+        readonly_mcp_tools: Exact MCP tool names approved for Ask/Plan when
+            :attr:`allow_readonly_mcp_in_restricted_modes` is set. Use this
+            when MCP comes from ``mcp_use_default`` or when strict provenance
+            is required; the whitelist overrides ``{server}_`` prefix matching.
+            Ignored outside Ask/Plan and when the opt-in is off.
         agent_id: Optional agent identifier recorded in
             ``RunnableConfig.configurable`` (e.g. for logging middleware).
         configurable: Extra ``RunnableConfig.configurable`` entries.
@@ -62,6 +70,7 @@ class ChatRequest:
     mcp_servers: list[str] | None = None
     mcp_use_default: bool = False
     allow_readonly_mcp_in_restricted_modes: bool = False
+    readonly_mcp_tools: list[str] | None = None
     skills: list[str] | None = None
     conversation_mode: str | None = None
     rubric: str | None = None
@@ -117,7 +126,10 @@ class ChatRequest:
         automatically; existing keys in ``self.configurable`` win over the
         auto-injected values except Ask/Plan which force empty skills/MCP.
         """
-        from octop_harness.middleware.conversation_mode import parse_conversation_mode
+        from octop_harness.middleware.conversation_mode import (
+            CONFIG_READONLY_MCP_TOOLS_KEY,
+            parse_conversation_mode,
+        )
 
         configurable: dict[str, Any] = {"thread_id": self.thread_id}
         _assign_if_not_none(
@@ -137,6 +149,10 @@ class ChatRequest:
             configurable["conversation_mode"] = parse_conversation_mode(self.conversation_mode)
         if self.rubric is not None and self.rubric.strip():
             configurable["rubric"] = self.rubric.strip()
+        if self.readonly_mcp_tools is not None:
+            configurable[CONFIG_READONLY_MCP_TOOLS_KEY] = [
+                str(name).strip() for name in self.readonly_mcp_tools if str(name).strip()
+            ]
         if self.configurable:
             configurable.update(self.configurable)
         _restrict_ask_plan_config(
@@ -172,6 +188,7 @@ def _restrict_ask_plan_config(
 ) -> None:
     from octop_harness.middleware.conversation_mode import (
         CONFIG_ALLOW_READONLY_MCP_KEY,
+        CONFIG_READONLY_MCP_TOOLS_KEY,
         parse_conversation_mode,
     )
 
@@ -186,6 +203,7 @@ def _restrict_ask_plan_config(
         configurable["mcp_servers"] = []
         configurable.pop("mcp_use_default", None)
         configurable.pop(CONFIG_ALLOW_READONLY_MCP_KEY, None)
+        configurable.pop(CONFIG_READONLY_MCP_TOOLS_KEY, None)
 
 
 _ROLE_TO_MESSAGE: dict[str, type[BaseMessage]] = {
