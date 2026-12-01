@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 新增
 
+- 新增可选中间件 `HashlineEditMiddleware`（默认关闭）：`read_file` 在行号旁附带 3 位十六进制内容哈希，编辑时以哈希锚定目标行，文件在读取后被改动则拒绝应用，避免按过期行号误改。
 - 默认安装 `TaskReliabilityMiddleware` 与 `task_checkpoint`：按会话保存目标、阻塞和下一步，压缩或从持久 checkpoint 重建后恢复提示；完成标记校验本轮真实、写后验收证据。限制相同失败调用，不自动重放结果不确定的写操作；提供六场景离线运行时契约评测。
 - 导出 `SnapshotSqliteSaver`：运行检查点仅在内存中处理，每次写入等待宿主持久化确认，支持从宿主快照恢复及连接可用性检查。
 
