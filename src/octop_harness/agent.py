@@ -46,6 +46,7 @@ from octop_harness.middleware.bootstrap import BootstrapMiddleware, bootstrap_ma
 from octop_harness.middleware.checkpoint_ts import CheckpointTsMiddleware
 from octop_harness.middleware.context_usage import ContextUsageMiddleware
 from octop_harness.middleware.grounding import GroundingMiddleware
+from octop_harness.middleware.hashline_edit import HashlineEditMiddleware
 from octop_harness.middleware.mcp_tool_error import McpToolErrorMiddleware
 from octop_harness.middleware.mcp_tools import MCPToolMiddleware
 from octop_harness.middleware.media_offload import MediaOffloadMiddleware
@@ -1750,6 +1751,8 @@ class HarnessAgent:
                     workspace=self._workspace,
                 )
             )
+        if cfg.hashline_edit_enabled:
+            items.append(HashlineEditMiddleware(backend=self._backend))
         items.append(TaskReliabilityMiddleware())
         items.append(McpToolErrorMiddleware())
         return items

@@ -745,10 +745,13 @@ class HarnessAgentConfig:
     rubric_max_iterations: int = 2
     rubric_model: str | None = None
 
-    # —— Grounding & tool result budget ——
+    # —— Grounding, hashline edits & tool result budget ——
     # Annotate stale reads after file writes and empty/error tool results so the
     # model does not cite superseded snapshots or fabricate missing evidence.
     grounding_enabled: bool = True
+    # Opt-in hash-anchored file reading and editing (``<line>#<hash>`` anchors
+    # on ``read_file`` + optional anchor arguments on ``edit_file``).
+    hashline_edit_enabled: bool = False
     # Cap oversized plain-text tool outputs to this token budget (head + tail),
     # spilling the full text to ``tool_result_spill_dir``. ``<= 0`` disables.
     tool_result_max_tokens: int = 25_000
@@ -1150,6 +1153,7 @@ class HarnessAgentConfig:
             "rubric_max_iterations": self.rubric_max_iterations,
             "rubric_model": self.rubric_model,
             "grounding_enabled": self.grounding_enabled,
+            "hashline_edit_enabled": self.hashline_edit_enabled,
             "tool_result_max_tokens": self.tool_result_max_tokens,
             "tool_result_spill_dir": self.tool_result_spill_dir,
             "media_offload_enabled": self.media_offload_enabled,
@@ -1383,6 +1387,8 @@ def _validate_intelligence_settings(config: HarnessAgentConfig) -> None:
     object.__setattr__(config, "tool_result_spill_dir", validate_spill_dir(config.tool_result_spill_dir))
     if not isinstance(config.grounding_enabled, bool):
         raise ValueError("grounding_enabled must be a bool")
+    if not isinstance(config.hashline_edit_enabled, bool):
+        raise ValueError("hashline_edit_enabled must be a bool")
     if not isinstance(config.summarization_tool_enabled, bool):
         raise ValueError("summarization_tool_enabled must be a bool")
     if not isinstance(config.subagent_inherit_readonly_mcp, bool):
