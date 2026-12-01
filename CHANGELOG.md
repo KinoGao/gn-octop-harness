@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 新增
 
+- Windows 桌面办公安全增强（`1.0.11+gn.6`）：
+  - `HarnessLocalShellBackend` 与插件依赖安装在 Windows 下透传 `CREATE_NO_WINDOW`，消除后台执行命令时的控制台黑框弹窗。
+  - `resolve_local_execute_env` 自动注入 `OCTOP_SCRIPT_TEMP_DIR`（`%TEMP%\octop-scripts`）并在执行前确保目录存在；执行准则提示词要求所有临时处理脚本写入并在系统临时目录中运行。
+  - 新增 `WindowsCDriveGuardian` 并默认开启 `ToolGuardPolicy(mode="require_approval")`：写/删 `C:\Windows`、`C:\Program Files`、`C:\ProgramData` 等系统目录直接硬拦截；除当前授权工作区与 `%TEMP%\octop-scripts` 外涉及 C 盘路径的命令统一触发审批卡片；补全 PowerShell/Windows 删除及高危规则与 `delete` 文件删除工具确认。
 - 新增可选中间件 `HashlineEditMiddleware`（默认关闭）：`read_file` 在行号旁附带 3 位十六进制内容哈希，编辑时以哈希锚定目标行，文件在读取后被改动则拒绝应用，避免按过期行号误改。
 - 默认安装 `TaskReliabilityMiddleware` 与 `task_checkpoint`：按会话保存目标、阻塞和下一步，压缩或从持久 checkpoint 重建后恢复提示；完成标记校验本轮真实、写后验收证据。限制相同失败调用，不自动重放结果不确定的写操作；提供六场景离线运行时契约评测。
 - 导出 `SnapshotSqliteSaver`：运行检查点仅在内存中处理，每次写入等待宿主持久化确认，支持从宿主快照恢复及连接可用性检查。

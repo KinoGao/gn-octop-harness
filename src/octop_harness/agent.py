@@ -1595,11 +1595,16 @@ class HarnessAgent:
         if cfg.tool_guard_enabled:
             from octop_harness.middleware.tool_guard import ToolGuardMiddleware
 
+            allowed_roots: list[str | Path] = []
+            if cfg.workspace_dir:
+                allowed_roots.append(cfg.workspace_dir)
+            allowed_roots.extend(cfg.tool_guard_allowed_roots)
             chain.append(
                 ToolGuardMiddleware(
                     enabled=True,
                     mode=cfg.tool_guard_mode,
                     rules_dir=cfg.tool_guard_rules_dir,
+                    allowed_roots=allowed_roots,
                 )
             )
 

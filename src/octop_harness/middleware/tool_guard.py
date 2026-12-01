@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -32,9 +32,15 @@ class ToolGuardMiddleware(AgentMiddleware[Any, Any]):
         enabled: bool = True,
         mode: ToolGuardMode = "block",
         rules_dir: Path | str | None = None,
+        allowed_roots: Sequence[str | Path] | None = None,
     ) -> None:
         super().__init__()
-        self._engine = ToolGuardEngine(enabled=enabled, mode=mode, rules_dir=rules_dir)
+        self._engine = ToolGuardEngine(
+            enabled=enabled,
+            mode=mode,
+            rules_dir=rules_dir,
+            allowed_roots=allowed_roots,
+        )
 
     def configure(self, *, enabled: bool | None = None, mode: ToolGuardMode | None = None) -> None:
         self._engine.configure(enabled=enabled, mode=mode)
@@ -52,6 +58,20 @@ class ToolGuardMiddleware(AgentMiddleware[Any, Any]):
         result = self._engine.guard(tool_name, params)
         if result is None:
             return await handler(request)
+
+        if self._engine.should_hard_block(result):
+            message = format_block_message(result, mode="block")
+            logger.warning(
+                "Tool guard hard-blocked %s (%d finding(s), mode=%s)",
+                tool_name,
+                len(result.findings),
+                self._engine.mode,
+            )
+            return ToolMessage(
+                content=message,
+                tool_call_id=str(tool_call.get("id", "")),
+                status="error",
+            )
 
         if self._engine.mode == "require_approval" and self._engine.should_block(result):
             return await self._await_approval(request, handler, result)

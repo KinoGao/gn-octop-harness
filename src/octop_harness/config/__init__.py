@@ -688,6 +688,7 @@ class HarnessAgentConfig:
     tool_guard_enabled: bool = True
     tool_guard_mode: Literal["block", "warn", "require_approval"] = "block"
     tool_guard_rules_dir: str | Path | None = None
+    tool_guard_allowed_roots: tuple[str, ...] = ()
 
     # —— Ask user (agent-initiated question) ——
     # Mounts the ``ask_user_question`` tool and pauses the graph on it via a
@@ -1140,6 +1141,7 @@ class HarnessAgentConfig:
             "tool_guard_rules_dir": _path_to_str(self.tool_guard_rules_dir)
             if self.tool_guard_rules_dir is not None
             else None,
+            "tool_guard_allowed_roots": list(self.tool_guard_allowed_roots),
             "ask_user_enabled": self.ask_user_enabled,
             "team_enabled": self.team_enabled,
             "team_peers": list(self.team_peers) if self.team_peers is not None else None,

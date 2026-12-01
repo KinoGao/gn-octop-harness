@@ -94,7 +94,7 @@ class ToolGuardPolicy:
     """Regex scan of shell tool parameters before execution."""
 
     enabled: bool = True
-    mode: ToolGuardMode = "warn"
+    mode: ToolGuardMode = "require_approval"
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -175,7 +175,7 @@ class SecurityPolicy:
             ),
             pii=PiiPolicy(),
             skill_scan=SkillScanPolicy(mode="warn"),
-            tool_guard=ToolGuardPolicy(enabled=True, mode="warn"),
+            tool_guard=ToolGuardPolicy(enabled=True, mode="require_approval"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -228,7 +228,11 @@ class SecurityPolicy:
             skill_scan=SkillScanPolicy(mode=_choice(scan_raw.get("mode", "warn"), ("off", "warn", "block"), "warn")),
             tool_guard=ToolGuardPolicy(
                 enabled=bool(tg_raw.get("enabled", True)),
-                mode=_choice(tg_raw.get("mode", "warn"), ("block", "warn", "require_approval"), "warn"),
+                mode=_choice(
+                    tg_raw.get("mode", "require_approval"),
+                    ("block", "warn", "require_approval"),
+                    "require_approval",
+                ),
             ),
         )
 

@@ -19,10 +19,27 @@
     - "\\brm\\b"
     - "\\bdel\\b"
     - "\\bRemove-Item\\b"
+    - "\\b(rmdir|rd|erase)\\b"
+    - "(?:^|[;&|\\n]\\s*)ri(?:\\s|$)"
+    - "\\bClear-Content\\b"
+    - "\\[(?:System\\.)?IO\\.(?:File|Directory)\\]::Delete\\b"
+    - "\\b(shutil\\.rmtree|os\\.remove|os\\.unlink)\\s*\\("
+    - "\\.unlink\\s*\\("
   exclude_patterns:
     - "^\\s*#"
-  description: "Shell command contains 'rm' which may cause data loss"
+  description: "Shell command deletes files or directories which may cause data loss"
   remediation: "Confirm with the user before removing files or directories"
+
+# ── delete tool: structured file removal ──────────────────────────────
+- id: TOOL_FILE_DELETE
+  tools: [delete, delete_file]
+  params: [path, file_path]
+  category: command_injection
+  severity: HIGH
+  patterns:
+    - ".+"
+  description: "File deletion tool removes a file or directory"
+  remediation: "Confirm with the user before deleting files or directories"
 
 # ── mv: file / directory move / rename ────────────────────────────────
 - id: TOOL_CMD_DANGEROUS_MV
@@ -46,6 +63,8 @@
     - "\\bmke2fs\\b"
     - "\\bdd\\s+.*of=\\/dev\\/"
     - ">\\s*\\/dev\\/(sd[a-z][0-9]*|vd[a-z][0-9]*|nvme\\d+n\\d+(p\\d+)?)"
+    - "\\b(Format-Volume|Clear-Disk|Initialize-Disk|Remove-Partition|diskpart)\\b"
+    - "\\bformat\\s+[A-Za-z]:"
   description: "Detects low-level disk formatting or wiping commands"
   remediation: "Block operation. Agents should not format or overwrite raw block devices."
 
@@ -308,3 +327,20 @@
     - "^\\s*#"
   description: "Command uses Zsh-specific builtins that can bypass security checks"
   remediation: "Block Zsh module/builtin commands. These provide raw file I/O, network, and execution capabilities that bypass normal permission checks."
+
+# ── PowerShell Evasion, Remote Execution & Registry Modification ──────
+- id: TOOL_CMD_POWERSHELL_DANGEROUS
+  tools: [bash, execute]
+  params: [command]
+  category: code_execution
+  severity: HIGH
+  patterns:
+    - "\\b(Invoke-Expression|iex)\\b"
+    - "(?:^|\\s)-(?:e|ec|enc|enco|encod|encode|encoded|encodedc|encodedco|encodedcom|encodedcomm|encodedcomma|encodedcomman|encodedcommand)\\s+[A-Za-z0-9+/=]{8,}"
+    - "\\b(Invoke-WebRequest|iwr|Invoke-RestMethod|irm|curl|wget)\\b.*\\|\\s*(?:iex|Invoke-Expression|powershell|pwsh)\\b"
+    - "\\bSet-ExecutionPolicy\\b"
+    - "\\breg\\s+(delete|add|import)\\b"
+  exclude_patterns:
+    - "^\\s*#"
+  description: "PowerShell command uses dynamic evaluation, encoded payloads, execution policy changes, or registry modifications"
+  remediation: "Confirm with user before running high-risk PowerShell evaluation, policy, or registry commands."

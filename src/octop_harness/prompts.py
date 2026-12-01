@@ -22,6 +22,17 @@ _DISCIPLINE_ZH = "\n".join(
             "- **遇错先分析再换路**: 工具报错或返回空结果时, 先分析根因并调整策略或缩小范围, "
             "不要盲目重复同样调用, 也不凭空补全缺失证据。"
         ),
+        (
+            "- **临时脚本落入临时目录**: 仅为处理文件、转换格式或执行一次性任务生成的临时脚本"
+            " (`.py`/`.ps1`/`.bat`/`.cmd`/`.sh`/`.js` 等), 必须写入并在系统临时目录"
+            " (Windows 下为 `%TEMP%\\octop-scripts` 或 `$env:OCTOP_SCRIPT_TEMP_DIR`) 中运行, "
+            "不要散落在用户办公目录或 `C:\\` 根目录; 仅当用户明确要求创建或修改代码交付物时才保存到工作区。"
+        ),
+        (
+            "- **保护系统与敏感目录**: 严禁向 `C:\\Windows`、`C:\\Program Files`、`C:\\ProgramData` "
+            "等系统目录写入或删除文件; 除当前授权目录与临时脚本目录外, 不要随意访问或修改 C 盘其他路径, "
+            "执行删除操作前必须获得用户确认。"
+        ),
     )
 )
 
@@ -44,6 +55,18 @@ _DISCIPLINE_EN = "\n".join(
         (
             "- **Reflect on failures**: When a tool fails or returns empty evidence, diagnose why and adjust strategy "
             "instead of repeating the same call or inventing missing facts."
+        ),
+        (
+            "- **Place temporary scripts in the temp directory**: Any helper or one-off script "
+            "(`.py`/`.ps1`/`.bat`/`.cmd`/`.sh`/`.js`) generated to process user files must be written to "
+            "and executed from the OS temp directory (`%TEMP%\\octop-scripts` / `$env:OCTOP_SCRIPT_TEMP_DIR` "
+            "on Windows) rather than cluttering the user's office folder or `C:\\` root; only save scripts in "
+            "the workspace when the user explicitly asks for a code deliverable there."
+        ),
+        (
+            "- **Protect sensitive system paths**: Never write to or delete files under Windows system "
+            "directories (`C:\\Windows`, `C:\\Program Files`, `C:\\ProgramData`, etc.); avoid accessing `C:` "
+            "paths outside the authorized workspace and temp script directory, and always confirm before deletions."
         ),
     )
 )

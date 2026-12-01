@@ -22,6 +22,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -195,6 +196,24 @@ def docker_base_env() -> dict[str, str]:
     }
 
 
+SCRIPT_TEMP_SUBDIR = "octop-scripts"
+
+
+def resolve_script_temp_dir(env: Mapping[str, str] | None = None) -> Path:
+    """Return the dedicated directory for agent-generated temporary scripts.
+
+    Uses Windows ``TEMP`` / ``TMP`` (or POSIX ``TMPDIR`` / :func:`tempfile.gettempdir`)
+    with an isolated ``octop-scripts`` subdirectory so helper scripts stay out of
+    user office folders and the ``C:\\`` root.
+    """
+    source = env if env is not None else os.environ
+    for key in ("TEMP", "TMP", "TMPDIR"):
+        raw = str(source.get(key) or "").strip()
+        if raw:
+            return Path(raw) / SCRIPT_TEMP_SUBDIR
+    return Path(tempfile.gettempdir()) / SCRIPT_TEMP_SUBDIR
+
+
 def resolve_local_execute_env(
     *,
     inherit: bool = True,
@@ -205,11 +224,14 @@ def resolve_local_execute_env(
     """Host shell: live ``os.environ`` + extra + workspace ``.env`` (reader, else host file)."""
     base: Mapping[str, str] = os.environ if inherit else {}
     env = overlay_env(base, extra or {}, protect=False)
-    return overlay_env(
+    merged = overlay_env(
         env,
         _workspace_dotenv(reader=workspace_reader, host_dir=workspace_dir),
         protect=True,
     )
+    if inherit and not merged.get("OCTOP_SCRIPT_TEMP_DIR"):
+        merged["OCTOP_SCRIPT_TEMP_DIR"] = str(resolve_script_temp_dir(merged))
+    return merged
 
 
 def resolve_docker_execute_env(

@@ -15,10 +15,10 @@ def test_defaults_disables_hitl() -> None:
     assert policy.resolve_interrupt_on() is None
 
 
-def test_defaults_tool_guard_warn_only() -> None:
+def test_defaults_tool_guard_require_approval() -> None:
     policy = SecurityPolicy.defaults()
     assert policy.tool_guard.enabled is True
-    assert policy.tool_guard.mode == "warn"
+    assert policy.tool_guard.mode == "require_approval"
 
 
 def test_disabled_hitl_returns_none() -> None:

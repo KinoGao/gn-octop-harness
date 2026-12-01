@@ -26,19 +26,30 @@ def discover_plugin_dirs(plugins_root: Path) -> list[Path]:
     return out
 
 
+def _windows_subprocess_kwargs() -> dict[str, object]:
+    if sys.platform == "win32":
+        flag = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if flag:
+            return {"creationflags": flag}
+    return {}
+
+
 def _install_requires(plugin_dir: Path, requires: tuple[str, ...]) -> None:
     req_file = plugin_dir / "requirements.txt"
+    win_kwargs = _windows_subprocess_kwargs()
     if req_file.is_file():
         subprocess.run(
             [sys.executable, "-m", "pip", "install", "-r", str(req_file)],
             check=False,
             capture_output=True,
+            **win_kwargs,  # type: ignore[call-overload]
         )
     if requires:
         subprocess.run(
             [sys.executable, "-m", "pip", "install", *requires],
             check=False,
             capture_output=True,
+            **win_kwargs,  # type: ignore[call-overload]
         )
 
 

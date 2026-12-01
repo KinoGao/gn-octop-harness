@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
 from octop_harness.backends.utils import DEFENSIVE_OP_ERRORS
 from octop_harness.security.tool_guard.models import GuardSeverity, ToolGuardResult
 from octop_harness.security.tool_guard.rule_guardian import RuleBasedToolGuardian
+from octop_harness.security.tool_guard.windows_drive_guardian import WindowsCDriveGuardian
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +33,15 @@ class ToolGuardEngine:
         enabled: bool = True,
         mode: ToolGuardMode = "block",
         rules_dir: Path | str | None = None,
+        allowed_roots: Sequence[str | Path] | None = None,
     ) -> None:
         self._enabled = enabled
         self._mode = mode
         resolved = Path(rules_dir) if rules_dir is not None else None
-        self._guardians = [RuleBasedToolGuardian(rules_dir=resolved)]
+        self._guardians: list[Any] = [
+            RuleBasedToolGuardian(rules_dir=resolved),
+            WindowsCDriveGuardian(allowed_roots=allowed_roots),
+        ]
 
     def reload_rules(self) -> None:
         for guardian in self._guardians:
@@ -60,6 +66,12 @@ class ToolGuardEngine:
         if not blocking:
             return False
         return any(f.severity in blocking for f in result.findings)
+
+    def should_hard_block(self, result: ToolGuardResult) -> bool:
+        """True when a finding must be blocked directly without offering approval."""
+        if not self._enabled or self._mode == "warn":
+            return False
+        return result.has_hard_block
 
     def guard(self, tool_name: str, params: dict[str, Any]) -> ToolGuardResult | None:
         if not self._enabled:

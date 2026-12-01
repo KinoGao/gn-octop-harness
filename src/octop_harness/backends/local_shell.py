@@ -8,6 +8,7 @@ runs from the host workspace.
 
 from __future__ import annotations
 
+import contextlib
 import locale
 import os
 import re
@@ -249,6 +250,15 @@ def format_execute_result(
     )
 
 
+def _windows_subprocess_kwargs() -> dict[str, Any]:
+    """Prevent console window popups when spawning child shells on Windows."""
+    if os.name == "nt":
+        create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if create_no_window:
+            return {"creationflags": create_no_window}
+    return {}
+
+
 class HarnessLocalShellBackend(LocalShellBackend):
     """Host shell with workspace cwd and conservative virtual-path translation."""
 
@@ -322,6 +332,10 @@ class HarnessLocalShellBackend(LocalShellBackend):
                 exit_code=1,
                 truncated=False,
             )
+        script_temp_dir = (self._env or {}).get("OCTOP_SCRIPT_TEMP_DIR")
+        if script_temp_dir:
+            with contextlib.suppress(OSError):
+                Path(script_temp_dir).mkdir(parents=True, exist_ok=True)
         try:
             result = subprocess.run(
                 command,
@@ -332,6 +346,7 @@ class HarnessLocalShellBackend(LocalShellBackend):
                 timeout=effective_timeout,
                 env=self._env,
                 cwd=str(self._host_execute_cwd()),
+                **_windows_subprocess_kwargs(),
             )
             # Decode explicitly instead of passing ``text=True``: see
             # :func:`decode_child_output` for why the locale code page is wrong.

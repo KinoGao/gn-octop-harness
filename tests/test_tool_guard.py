@@ -58,7 +58,7 @@ def test_security_policy_applies_tool_guard() -> None:
     cfg = HarnessAgentConfig(name="demo", workspace_dir="/tmp/demo")
     applied = policy.apply_to_config(cfg)
     assert applied.tool_guard_enabled is True
-    assert applied.tool_guard_mode == "warn"
+    assert applied.tool_guard_mode == "require_approval"
 
 
 def test_tool_guard_round_trip_dict() -> None:

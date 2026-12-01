@@ -44,6 +44,7 @@ class GuardFinding:
     snippet: str | None = None
     remediation: str | None = None
     guardian: str | None = None
+    hard_block: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -59,6 +60,7 @@ class GuardFinding:
             "snippet": self.snippet,
             "remediation": self.remediation,
             "guardian": self.guardian,
+            "hard_block": self.hard_block,
         }
 
 
@@ -70,6 +72,10 @@ class ToolGuardResult:
     guard_duration_seconds: float = 0.0
     guardians_used: list[str] = field(default_factory=list)
     timestamp: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    @property
+    def has_hard_block(self) -> bool:
+        return any(f.hard_block for f in self.findings)
 
     @property
     def is_safe(self) -> bool:
