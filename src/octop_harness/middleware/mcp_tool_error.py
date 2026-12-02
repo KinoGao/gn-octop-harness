@@ -6,10 +6,12 @@ the arguments were already accepted, so the result says not to retry by editing 
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+import httpx
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import ToolMessage
 from langgraph.errors import GraphBubbleUp
@@ -28,6 +30,10 @@ _ARGUMENT_HINT = (
 _OUTPUT_NOTE = (
     "The tool accepted the arguments and then failed its own output schema. "
     "Do not retry this call by changing the arguments."
+)
+_TRANSIENT_NOTE = (
+    "The tool failed due to a timeout or transient network/connection error. "
+    "You may narrow the query scope or report the outage to the user."
 )
 
 
@@ -62,8 +68,19 @@ def _find_output_schema_error(exc: BaseException) -> RuntimeError | None:
     return None
 
 
+def _find_transient_error(exc: BaseException) -> BaseException | None:
+    if isinstance(exc, (TimeoutError, ConnectionError, httpx.HTTPError)):
+        return exc
+    if isinstance(exc, BaseExceptionGroup):
+        for sub in exc.exceptions:
+            found = _find_transient_error(sub)
+            if found is not None:
+                return found
+    return None
+
+
 def _has_control_flow(exc: BaseException) -> bool:
-    if isinstance(exc, (GraphBubbleUp, KeyboardInterrupt, SystemExit)):
+    if isinstance(exc, (GraphBubbleUp, KeyboardInterrupt, SystemExit, asyncio.CancelledError)):
         return True
     if isinstance(exc, BaseExceptionGroup):
         return any(_has_control_flow(sub) for sub in exc.exceptions)
@@ -114,6 +131,17 @@ def _soften(request: ToolCallRequest, exc: BaseException) -> ToolMessage | None:
             str(schema_error)[:500],
         )
         return _tool_message(request, _output_schema_text(tool_name, schema_error), outcome="outcome_unknown")
+    transient = _find_transient_error(exc)
+    if transient is not None:
+        logger.warning(
+            "Tool %s hit transient error (%s): %s", tool_name, type(transient).__name__, str(transient)[:300]
+        )
+        detail = _clip(f"{type(transient).__name__}: {transient}")
+        return _tool_message(
+            request,
+            f"Tool `{tool_name}` timed out or failed to connect: {detail}\n\n{_TRANSIENT_NOTE}",
+            outcome="outcome_unknown",
+        )
     return None
 
 

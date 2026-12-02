@@ -103,6 +103,7 @@ _TOOLS_ALWAYS_KEPT = frozenset(
     {
         "ls",
         "read_file",
+        "batch_probe_files",
         "write_file",
         "edit_file",
         "delete",

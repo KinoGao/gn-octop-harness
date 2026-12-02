@@ -50,6 +50,7 @@ ASK_READ_TOOLS: frozenset[str] = frozenset(
     {
         "ls",
         "read_file",
+        "batch_probe_files",
         "glob",
         "grep",
         "web_fetch",

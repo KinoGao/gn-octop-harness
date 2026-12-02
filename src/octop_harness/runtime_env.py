@@ -229,8 +229,11 @@ def resolve_local_execute_env(
         _workspace_dotenv(reader=workspace_reader, host_dir=workspace_dir),
         protect=True,
     )
-    if inherit and not merged.get("OCTOP_SCRIPT_TEMP_DIR"):
-        merged["OCTOP_SCRIPT_TEMP_DIR"] = str(resolve_script_temp_dir(merged))
+    if inherit:
+        if not merged.get("OCTOP_SCRIPT_TEMP_DIR"):
+            merged["OCTOP_SCRIPT_TEMP_DIR"] = str(resolve_script_temp_dir(merged))
+        merged.setdefault("PYTHONUTF8", "1")
+        merged.setdefault("PYTHONIOENCODING", "utf-8")
     return merged
 
 

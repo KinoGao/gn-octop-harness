@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 新增
 
+- 批量探测与运行时韧性加固（`1.0.11+gn.7`）：
+  - 新增内置只读工具 `batch_probe_files`（Ask/Plan 模式可用且决策中间件常驻保留）：基于 `BackendWorkspace` 并发探测最多 30 个陌生文件（CSV/TSV/XLSX/JSON/JSONL/Markdown/文本等），本地提取可读性/权限错误、表头/字段结构、行数与最新日期范围，只返回精简摘要表，避免 15~20 轮循环读文件塞爆上下文。
+  - 执行准则新增「3+ 陌生文件/多维表批量探测优先」引导。
+  - `resolve_local_execute_env` 在宿主机继承环境下默认注入 `PYTHONUTF8=1` 与 `PYTHONIOENCODING=utf-8`，避免中文 Windows（CP936）下临时 Python 脚本输出崩溃。
+  - `McpToolErrorMiddleware` 软化 `TimeoutError` / `ConnectionError` / `httpx.HTTPError` 等瞬时网络与超时异常为可恢复的 `ToolMessage(status="error")`，不再直接打崩整轮对话。
 - Windows 桌面办公安全增强（`1.0.11+gn.6`）：
   - `HarnessLocalShellBackend` 与插件依赖安装在 Windows 下透传 `CREATE_NO_WINDOW`，消除后台执行命令时的控制台黑框弹窗。
   - `resolve_local_execute_env` 自动注入 `OCTOP_SCRIPT_TEMP_DIR`（`%TEMP%\octop-scripts`）并在执行前确保目录存在；执行准则提示词要求所有临时处理脚本写入并在系统临时目录中运行。

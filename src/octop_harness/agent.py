@@ -24,6 +24,7 @@ from octop_harness.backends.utils import DEFENSIVE_OP_ERRORS
 from octop_harness.backends.workspace import DEFAULT_MEMORY_FILES, BackendWorkspace
 from octop_harness.builtin.tools import browser_use, web_fetch
 from octop_harness.builtin.tools.ask_user import ASK_USER_TOOL_NAME, ask_user_question
+from octop_harness.builtin.tools.batch_probe import build_batch_probe_files_tool
 from octop_harness.builtin.tools.current_time import CurrentTimeTool
 from octop_harness.builtin.tools.desktop_screenshot import build_desktop_screenshot_tool
 from octop_harness.builtin.tools.env_file import build_env_file_tools
@@ -1491,6 +1492,7 @@ class HarnessAgent:
             browser_use,
             build_desktop_screenshot_tool(self._workspace),
             build_send_file_to_user_tool(self._workspace),
+            build_batch_probe_files_tool(self._workspace),
             *build_env_file_tools(self._workspace),
         ]
         tools.extend(load_web_search_tools(cfg.web_search_tools))

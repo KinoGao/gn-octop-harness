@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from octop_harness.builtin.tools.ask_user import ASK_USER_TOOL_NAME, ask_user_question
+from octop_harness.builtin.tools.batch_probe import build_batch_probe_files_tool
 from octop_harness.builtin.tools.browser_use import browser_use
 from octop_harness.builtin.tools.current_time import current_time
 from octop_harness.builtin.tools.desktop_screenshot import (
@@ -18,6 +19,7 @@ __all__ = [
     "ASK_USER_TOOL_NAME",
     "ask_user_question",
     "browser_use",
+    "build_batch_probe_files_tool",
     "build_desktop_screenshot_tool",
     "build_env_file_tools",
     "build_media_generation_tools",
