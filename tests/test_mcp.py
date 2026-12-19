@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from langchain.agents.middleware import ModelRequest, ModelResponse
+from langchain_core.messages import ToolMessage
 from langchain_core.runnables.config import var_child_runnable_config
 from pydantic import ValidationError
 
@@ -405,34 +406,6 @@ class TestFilterToolsForMcpServers:
         )
         assert [t.name for t in filtered] == ["builtin", "github_search"]
 
-    def test_prefers_longest_server_prefix(self) -> None:
-        tools = [
-            _named_tool("docs_read"),
-            _named_tool("docs_team_read"),
-            _named_tool("builtin"),
-        ]
-        mcp_names = frozenset({"docs_read", "docs_team_read"})
-        server_names = frozenset({"docs", "docs_team"})
-
-        assert [
-            tool.name
-            for tool in filter_tools_for_mcp_servers(
-                tools,
-                mcp_tool_names=mcp_names,
-                server_names=server_names,
-                active_servers=["docs"],
-            )
-        ] == ["docs_read", "builtin"]
-        assert [
-            tool.name
-            for tool in filter_tools_for_mcp_servers(
-                tools,
-                mcp_tool_names=mcp_names,
-                server_names=server_names,
-                active_servers=["docs_team"],
-            )
-        ] == ["docs_team_read", "builtin"]
-
 
 class TestPrioritizeActiveMcpTools:
     def test_moves_active_mcp_after_builtins(self) -> None:
@@ -449,6 +422,28 @@ class TestPrioritizeActiveMcpTools:
 
 
 class TestMCPToolMiddleware:
+    @pytest.mark.asyncio
+    async def test_rejects_previous_selection_at_execution_even_with_overlapping_prefix(self) -> None:
+        mw = MCPToolMiddleware(
+            server_names=frozenset({"docs", "docs_team"}),
+            mcp_tool_names=frozenset({"docs_get", "docs_team_get"}),
+            default_servers=None,
+        )
+        call = MagicMock()
+        call.tool_call = {"name": "docs_team_get", "id": "test"}
+        call.runtime.config = {"configurable": {"mcp_servers": ["docs"]}}
+        handler = MagicMock(return_value=ToolMessage("allowed", tool_call_id="test"))
+        blocked = mw.wrap_tool_call(call, handler)
+        assert isinstance(blocked, ToolMessage) and blocked.status == "error"
+        handler.assert_not_called()
+        with self._runnable_config({"mcp_servers": ["docs"]}):
+            request = self._request([_named_tool("docs_get"), _named_tool("docs_team_get")])
+            assert [t.name for t in mw._apply_filter(request).tools] == ["docs_get"]
+        call.runtime.config = {"configurable": {"mcp_servers": []}}
+        assert (await mw.awrap_tool_call(call, MagicMock())).status == "error"
+        call.runtime.config = {"configurable": {"mcp_servers": ["docs_team"]}}
+        assert mw.wrap_tool_call(call, handler) == handler.return_value
+
     @contextmanager
     def _runnable_config(self, configurable: dict[str, object]) -> Iterator[None]:
         token = var_child_runnable_config.set({"configurable": configurable})
@@ -476,6 +471,20 @@ class TestMCPToolMiddleware:
             runtime=MagicMock(),
             model_settings={},
         )
+
+    def test_selection_note_is_scoped_to_the_current_request(self, sample_tools: list[MagicMock]) -> None:
+        mw = self._middleware()
+        req = self._request(list(sample_tools))
+        with self._runnable_config({"mcp_servers": ["math"]}):
+            note = mw._apply_filter(req).messages[-1]
+            assert note.additional_kwargs["_octop_turn_note"] is True
+            assert "math" in note.text and "github" not in note.text
+        with self._runnable_config({"mcp_servers": []}):
+            cleared = mw._apply_filter(req).messages[-1]
+            assert "none" in cleared.text and "math" not in cleared.text
+        with self._runnable_config({}):
+            assert mw._apply_filter(req).messages == []
+        assert req.messages == []
 
     def test_filters_out_mcp_without_opt_in(self, sample_tools: list[MagicMock]) -> None:
         mw = self._middleware()

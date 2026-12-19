@@ -17,7 +17,7 @@ from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 
 from octop_harness.middleware.runtime import runtime_config
-from octop_harness.skills.catalog import skill_identity_keys
+from octop_harness.skills.catalog import normalize_imported_skill, skill_identity_keys
 
 if TYPE_CHECKING:
     from octop_harness.config import HarnessAgentConfig
@@ -79,6 +79,7 @@ def install_canonical_skill_location_order() -> None:
     The lock covers the swap. The upstream method is kept and used when this
     formatter fails or the call no longer matches that 0.7.x signature.
     """
+    from deepagents.middleware import skills
     from deepagents.middleware.skills import SkillsMiddleware
 
     with _SKILLS_LOCATION_LOCK:
@@ -98,6 +99,17 @@ def install_canonical_skill_location_order() -> None:
         _format._octop_canonical_first = True  # type: ignore[attr-defined]
         _format._octop_original = current  # type: ignore[attr-defined]
         SkillsMiddleware._format_skills_locations = _format  # type: ignore[method-assign]
+
+        # Both the sync and async loaders use this parser. Keep upstream size,
+        # name, metadata and allowed-tools validation for imported skills too.
+        parse = skills._parse_skill_metadata
+
+        def _parse(content: str, skill_path: str, directory_name: str) -> SkillMetadata | None:
+            if len(content) <= skills.MAX_SKILL_FILE_SIZE:
+                content = normalize_imported_skill(content, directory_name)
+            return parse(content, skill_path, directory_name)
+
+        skills._parse_skill_metadata = _parse
 
 
 def _tool_base_name(name: str) -> str:

@@ -18,6 +18,7 @@ from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.types import Command
 
 from octop_harness.middleware.task_reliability import TaskReliabilityMiddleware
+from octop_harness.middleware.turn_note import is_turn_note
 
 
 class ScenarioModel(FakeMessagesListChatModel):
@@ -66,6 +67,29 @@ def test_completion_requires_observed_readback_and_rejects_fabricated_evidence()
     assert results["write-only"].status == "error"
     assert results["verified"].status == "success"
     assert list(state["task_progress"].values())[-1]["status"] == "completed"
+
+
+def test_resume_incomplete_observation_requires_a_fresh_read() -> None:
+    agent = graph(
+        [
+            checkpoint("stale", status="completed", evidence=["old"]),
+            call("read_file", "fresh"),
+            checkpoint("verified", status="completed", evidence=["fresh"]),
+            AIMessage(content="checked"),
+        ],
+        tools=[StructuredTool.from_function(lambda: "ok", name="read_file", description="read")],
+    )
+    config = {"configurable": {"thread_id": "resume"}}
+    agent.update_state(
+        config,
+        {"tool_observations": {"old": {"tool": "read_file", "outcome": "success", "step": 1, "turn": "turn-1"}}},
+        as_node="tools",
+    )
+    assert "old" in agent.get_state(config).values["tool_observations"]
+    state = agent.invoke({"messages": [HumanMessage(content="continue", id="turn-1")]}, config)
+    results = {message.tool_call_id: message for message in state["messages"] if isinstance(message, ToolMessage)}
+    assert "completion_unverified" in results["stale"].text
+    assert results["verified"].status == "success"
 
 
 def test_readback_before_mutation_does_not_verify_new_result() -> None:
@@ -201,6 +225,25 @@ def test_unrelated_read_does_not_unblock_uncertain_connector_write() -> None:
     )
     assert len(attempts) == 1
     assert "repeated_call_blocked" in state["messages"][-2].text
+
+
+def test_team_followup_does_not_request_checkpoint_for_member_evidence() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from langchain.agents.middleware import ModelRequest
+
+    runtime = SimpleNamespace(configurable={"octop_decision_followup": True})
+    messages = [HumanMessage(content="member result")]
+    request = ModelRequest(model=Mock(), messages=messages, tools=[], state={}, runtime=runtime)
+    middleware = TaskReliabilityMiddleware()
+    notes = "\n".join(msg.text for msg in middleware._prepare(request).messages)
+    assert "member report" in notes
+    assert "save task_checkpoint before waiting" not in notes
+    runtime.configurable.clear()
+    normal = "\n".join(msg.text for msg in middleware._prepare(request).messages)
+    assert "save task_checkpoint before waiting" in normal
+    assert "member report" not in normal
 
 
 def test_capability_note_uses_filtered_tools() -> None:
@@ -343,37 +386,6 @@ def test_existing_command_updates_and_readonly_artifact_are_preserved() -> None:
     assert state["tool_observations"]["remote"]["verification"] is True
 
 
-def test_delegated_task_inherits_successful_child_read_verification() -> None:
-    def task() -> Command[Any]:
-        return Command(
-            update={
-                "messages": [ToolMessage("child complete", tool_call_id="delegate")],
-                "tool_observations": {
-                    "child-read": {
-                        "tool": "read_file",
-                        "fingerprint": "child-read-fingerprint",
-                        "scope": "",
-                        "turn": "",
-                        "outcome": "success",
-                        "verification": True,
-                        "step": 1,
-                    }
-                },
-            }
-        )
-
-    agent = graph(
-        [
-            call("task", "delegate"),
-            checkpoint("done", status="completed", evidence=["delegate"]),
-            AIMessage(content="checked"),
-        ],
-        tools=[StructuredTool.from_function(task, name="task", description="delegate")],
-    )
-    state = invoke(agent)
-    assert state["tool_observations"]["delegate"]["verification"] is True
-
-
 def test_progress_survives_rebuild_and_message_compaction_without_cross_thread_leak(tmp_path: Any) -> None:
     config = {"configurable": {"thread_id": "one"}}
     path = str(tmp_path / "sessions.sqlite")
@@ -409,6 +421,43 @@ async def test_async_graph_records_parallel_results() -> None:
     state = await agent.ainvoke({"messages": [HumanMessage(content="read")]}, {"configurable": {"thread_id": "one"}})
     assert set(state["tool_observations"]) == {"a", "b"}
     assert state["messages"][-2].status == "success"
+
+
+def test_progress_updates_preserve_the_prefix_through_prior_tool_results() -> None:
+    from unittest.mock import Mock
+
+    from langchain.agents.middleware import ModelRequest, ModelResponse
+
+    middleware = TaskReliabilityMiddleware()
+    captured: list[ModelRequest] = []
+
+    def handler(req: ModelRequest) -> ModelResponse:
+        captured.append(req)
+        return ModelResponse(result=[])
+
+    messages: list[Any] = [HumanMessage(content="inspect", id="turn-1")]
+    observations: dict[str, Any] = {}
+    for step, key in enumerate(("first", "second"), start=1):
+        messages.extend([call("read_file", key), ToolMessage(content=f"result {key}", tool_call_id=key)])
+        observations[key] = {"tool": "read_file", "outcome": "success", "step": step, "turn": "turn-1"}
+        state: dict[str, Any] = {
+            "messages": messages.copy(),
+            "tool_observations": observations.copy(),
+            "task_progress": {key: {"next_step": f"check {key}"}},
+            "todos": [{"content": f"review {key}", "status": "pending"}],
+        }
+        request = ModelRequest(model=Mock(), messages=state["messages"], tools=[], state=state, runtime=Mock())
+        middleware.wrap_model_call(request, handler)
+        assert state["messages"] == messages
+
+    previous, current = (request.messages for request in captured)
+    assert current[:4] == previous[:4]
+    assert is_turn_note(current[1]) and "Runtime capability status" in current[1].text
+    assert current[2:-1] == messages[1:]
+    assert is_turn_note(current[-1])
+    assert "check second" in current[-1].text and "review second" in current[-1].text
+    assert "Recent tool observations" in current[-1].text
+    assert "check first" not in current[-1].text
 
 
 def test_consecutive_distinct_failures_inject_failure_reflection_note() -> None:

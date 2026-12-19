@@ -47,6 +47,67 @@ def sample_skills_metadata() -> list[dict[str, object]]:
     ]
 
 
+@pytest.mark.parametrize(
+    ("slug", "manifest", "name", "description"),
+    [
+        (
+            "marketing-social",
+            "---\nscene: marketing\nsub_scene: social\nskills:\n  - writer\n---\n\n# 社媒工作流\n",
+            "marketing-social",
+            "社媒工作流",
+        ),
+        (
+            "short-drama-writer",
+            '---\r\nname: Short Drama Writer\r\ndescription: "Writing: drama."\r\n  短剧创作。\r\n'
+            "allowed-tools: read_file\r\n---\r\n# Writer\r\n",
+            "Short Drama Writer",
+            "Writing: drama. 短剧创作。",
+        ),
+    ],
+)
+def test_imported_skill_metadata_matches_runtime_and_catalog(
+    slug: str, manifest: str, name: str, description: str
+) -> None:
+    from deepagents.middleware import skills
+
+    from octop_harness.middleware.skill_filter import install_canonical_skill_location_order
+    from octop_harness.skills.catalog import _parse_skill_frontmatter
+
+    install_canonical_skill_location_order()
+    path = f"/skills/{slug}/SKILL.md"
+    parsed = skills._parse_skill_metadata(content=manifest, skill_path=path, directory_name=slug)
+    assert parsed is not None
+    assert (parsed["name"], parsed["description"], parsed["path"]) == (name, description, path)
+    if "allowed-tools" in manifest:
+        assert parsed["allowed_tools"] == ["read_file"]
+    meta, _ = _parse_skill_frontmatter(manifest, slug)
+    assert (meta["name"], meta["description"]) == (name, description)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "name: unknown",
+        "scene: marketing\nsub_scene: social\nskills: []",
+        "scene: marketing\nsub_scene: social\nskills: [writer]\nremoved: true",
+        'name: writer\ndescription: "valid"\n  # A legal YAML comment',
+        'name: writer\ndescription: "invalid"\n  allowed-tools: execute',
+    ],
+)
+def test_skill_compatibility_does_not_change_unrelated_manifests(header: str) -> None:
+    from deepagents.middleware import skills
+
+    from octop_harness.middleware.skill_filter import install_canonical_skill_location_order
+
+    install_canonical_skill_location_order()
+    content = f"---\n{header}\n---\n# Title\n"
+    parsed = skills._parse_skill_metadata(content, "/skills/marketing-social/SKILL.md", "marketing-social")
+    if "# A legal" in header:
+        assert parsed and parsed["description"] == "valid"
+    else:
+        assert parsed is None
+
+
 class TestSkillFilterMiddleware:
     @contextmanager
     def _runnable_config(self, configurable: dict[str, object]) -> Iterator[None]:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextvars import ContextVar
 from typing import Any
 
 import pytest
@@ -74,6 +75,41 @@ async def test_inbox_runs_target_then_source_then_callback() -> None:
     assert inbox.get(mid) is None
 
     await inbox.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_inbox_uses_each_submitters_context_for_member_and_followup() -> None:
+    mode = ContextVar("mode", default="default")
+    observed: list[tuple[str, str]] = []
+    processor = _Processor()
+
+    async def call(agent_id: str, request: ChatRequest) -> dict[str, Any]:
+        observed.append((agent_id, mode.get()))
+        return {"messages": [{"role": "assistant", "content": "done"}]}
+
+    inbox = HarnessAgentInboxManager(call_agent=call, processor=processor)
+    try:
+        for index, value in enumerate(("scheduled", "manual"), 1):
+            token = mode.set(value)
+            try:
+                inbox.enqueue(
+                    target_agent_id="child",
+                    source_agent_id="main",
+                    source_thread_id="room",
+                    message="check",
+                    user_id=index,
+                )
+            finally:
+                mode.reset(token)
+            await _wait_until(lambda index=index: len(processor.events) == index)
+    finally:
+        await inbox.shutdown()
+    assert observed == [
+        ("child", "scheduled"),
+        ("main", "scheduled"),
+        ("child", "manual"),
+        ("main", "manual"),
+    ]
 
 
 @pytest.mark.asyncio

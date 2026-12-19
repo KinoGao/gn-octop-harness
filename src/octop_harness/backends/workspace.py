@@ -703,6 +703,24 @@ class BackendWorkspace:
         add(workspace_candidate)
         return out
 
+    def _read_path_candidates(self, path: str) -> tuple[str, ...]:
+        """Logical and storage aliases checked before a policy-controlled read.
+
+        Include every read fallback, including legacy system paths and host
+        materialization, so choosing a different spelling cannot bypass a rule.
+        """
+        candidates: list[str] = [path]
+        for fragment in self._read_fragments(path):
+            candidates.append(fragment)
+            if not fragment.startswith(("/", "~")):
+                candidates.append(f"/{fragment}")
+            candidates.extend(
+                str(candidate) for candidate in self._iter_materialize_candidates(fragment, map_system_paths=False)
+            )
+            for key in self._candidate_storage_keys(fragment, map_system_paths=False):
+                candidates.extend((key, self.resolve_path(key)))
+        return tuple(dict.fromkeys(candidates))
+
     # ----- Sync I/O -----
 
     def exists(self, path: str) -> bool:

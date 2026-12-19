@@ -11,9 +11,11 @@ from __future__ import annotations
 import contextlib
 import locale
 import os
+import posixpath
 import re
 import shlex
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -21,7 +23,7 @@ from typing import Any
 from deepagents.backends import LocalShellBackend
 from deepagents.backends.protocol import ExecuteResponse
 
-from octop_harness.runtime_env import resolve_local_execute_env
+from octop_harness.runtime_env import resolve_local_execute_env, resolve_script_temp_dir
 
 # Quoted absolute path, or bare absolute token (heuristic; not a full shell parser).
 # Bare tokens stop at ``:`` so path-list values are considered segment-wise.
@@ -154,6 +156,12 @@ def rewrite_virtual_paths_in_command(
 
         raw = match.group("bare")
         assert raw is not None
+        if os.name == "nt":
+            # A drive path (C:/...) and switches such as cmd.exe /d /c are
+            # already native command syntax, even when the workspace is rooted.
+            prefix = match.string[max(0, match.start() - 2) : match.start()]
+            if re.fullmatch(r"[A-Za-z]:", prefix) or re.fullmatch(r"/[A-Za-z?]", raw):
+                return raw
         mapped = map_virtual_abs_path(raw, root_dir, workspace_dir=workspace_dir)
         if mapped == raw:
             return raw
@@ -250,6 +258,29 @@ def format_execute_result(
     )
 
 
+def _windows_powershell() -> str | None:
+    if os.name != "nt":
+        return None
+    system_root = os.environ.get("SYSTEMROOT") or os.environ.get("WINDIR")
+    if not system_root:
+        return None
+    shell = Path(system_root) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    return str(shell) if shell.is_file() else None
+
+
+def _powershell_command(shell: str, command: str) -> list[str]:
+    # Windows PowerShell otherwise uses the console code page for redirected
+    # output and reduces any native program failure to exit code 1.
+    script = (
+        "$ErrorActionPreference = 'Stop'\n"
+        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
+        "$OutputEncoding = [Console]::OutputEncoding\n"
+        f"{command}\n"
+        "if (-not $?) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }"
+    )
+    return [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]
+
+
 def _windows_subprocess_kwargs() -> dict[str, Any]:
     """Prevent console window popups when spawning child shells on Windows."""
     if os.name == "nt":
@@ -276,6 +307,7 @@ class HarnessLocalShellBackend(LocalShellBackend):
         self._explicit_virtual_paths = explicit_virtual_paths
         self._extra_env = {str(k): str(v) for k, v in dict(env or {}).items()}
         self._inherit_live = inherit_env
+        self._powershell = _windows_powershell()
         expanded_root = _expand_local_path(root_dir) if root_dir is not None else None
         super().__init__(
             root_dir=expanded_root,
@@ -286,6 +318,41 @@ class HarnessLocalShellBackend(LocalShellBackend):
         )
         self._workspace_dir = _expand_local_path(workspace_dir) if workspace_dir is not None else None
         self._workspace_dotenv_reader: Callable[[], dict[str, str]] | None = None
+
+    @property
+    def windows_shell_description(self) -> str:
+        """Describe the actual host runtime to the model without spawning a probe."""
+        if self._powershell:
+            return (
+                "Run Windows PowerShell (5.1 syntax, no profile) in the local workspace. "
+                "For a subfolder pass cwd='Reports' and run commands relative to it. "
+                "Never guess a drive letter from '/'. Use separate lines, no && or ||. "
+                "Use Get-Location, Get-ChildItem, Test-Path, Get-Content, Set-Content and Select-String. "
+                "Use -LiteralPath for exact names and -Encoding UTF8 for text. "
+                "In directories containing brackets, pass -LiteralPath (Join-Path $PWD 'file.txt'). "
+                "Prefer the dedicated file tools for simple reads and searches. "
+                "Use Get-Command only to check additional programs when needed. "
+                f"Python 3 is {sys.executable}. Run scripts with & $env:OCTOP_PYTHON_EXE -X utf8 '.\\script.py'. "
+                "Use $env:OCTOP_SCRIPT_TEMP_DIR for temporary scripts. "
+                "For cmd built-ins explicitly invoke cmd.exe /d /c. Returns output and exit code."
+            )
+        if os.name == "nt":
+            return f"Run Windows cmd.exe in the workspace. Use dir, type, findstr and cwd. Python 3: {sys.executable}."
+        return ""
+
+    def command_with_cwd(self, command: str, cwd: str) -> str:
+        if (self._powershell or os.name == "nt") and self.virtual_mode and not self._explicit_virtual_paths:
+            # A leading slash in tool output denotes the storage root. Converting
+            # it to a Windows path first would select the current drive's root.
+            virtual = cwd.replace("\\", "/")
+            if virtual.startswith("/") and not virtual.startswith("//"):
+                cwd = str(self.cwd / posixpath.normpath(virtual).lstrip("/"))
+        if self._powershell:
+            literal = str(Path(cwd)).replace("'", "''")
+            return f"Set-Location -LiteralPath '{literal}' -ErrorAction Stop\n{command}"
+        if os.name == "nt":
+            return f'cd /d "{cwd}" && {command}'
+        return f"cd -- {shlex.quote(cwd)} && {command}"
 
     def set_workspace_dotenv_reader(
         self,
@@ -301,6 +368,12 @@ class HarnessLocalShellBackend(LocalShellBackend):
             workspace_dir=self._workspace_dir,
             workspace_reader=self._workspace_dotenv_reader,
         )
+        if self._powershell or os.name == "nt":
+            # Desktop agents use a restricted env, even for a local shell.
+            self._env["OCTOP_PYTHON_EXE"] = sys.executable
+            self._env.setdefault("OCTOP_SCRIPT_TEMP_DIR", str(resolve_script_temp_dir(self._env)))
+            self._env.setdefault("PYTHONUTF8", "1")
+            self._env.setdefault("PYTHONIOENCODING", "utf-8")
 
     def _host_execute_cwd(self) -> Path:
         if self._workspace_dir is not None and self._workspace_dir.is_dir():
@@ -338,9 +411,9 @@ class HarnessLocalShellBackend(LocalShellBackend):
                 Path(script_temp_dir).mkdir(parents=True, exist_ok=True)
         try:
             result = subprocess.run(
-                command,
+                _powershell_command(self._powershell, command) if self._powershell else command,
                 check=False,
-                shell=True,
+                shell=self._powershell is None,
                 capture_output=True,
                 stdin=subprocess.DEVNULL,
                 timeout=effective_timeout,

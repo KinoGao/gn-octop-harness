@@ -133,6 +133,18 @@ def _soften(request: ToolCallRequest, exc: BaseException) -> ToolMessage | None:
         return _tool_message(request, _output_schema_text(tool_name, schema_error), outcome="outcome_unknown")
     transient = _find_transient_error(exc)
     if transient is not None:
+        if isinstance(transient, httpx.HTTPStatusError):
+            code = transient.response.status_code
+            outcome = {401: "authorization_required", 403: "permission_required", 429: "rate_limited"}.get(
+                code, "outcome_unknown"
+            )
+            return _tool_message(
+                request,
+                f"Tool `{tool_name}` failed with HTTP {code}: {_clip(str(transient))}\n\n"
+                "Wait for authorization, permission or backoff before another attempt. "
+                "For an uncertain result, inspect remote state before repeating a write.",
+                outcome=outcome,
+            )
         logger.warning(
             "Tool %s hit transient error (%s): %s", tool_name, type(transient).__name__, str(transient)[:300]
         )

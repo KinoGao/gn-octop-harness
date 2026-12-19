@@ -15,6 +15,10 @@ _DISCIPLINE_ZH = "\n".join(
         "- **先查证再结论**: 涉及文件、代码、数据或外部系统状态时, 先用工具读取核实, 不臆测未查看的内容。",
         "- **独立操作并行发起**: 无先后依赖的多个读取或搜索调用应在同一轮并行发出; 仅在后续参数依赖前序结果时串行。",
         (
+            "- 同一文件有多处修改时, 若 `edit_file` 提供 `additional_edits`, 用一次调用完成。"
+            "首处用常规参数, 其余按顺序放入该列表。"
+        ),
+        (
             "- **3+ 陌生文件/多维表批量探测优先**: 同时探查 3 个以上陌生文件或外部多维表/Base 时, "
             "不要逐个循环调用 `read_file` 或零散拉原始 JSON, 先用 `batch_probe_files` / 连接器的 `+batch-probe` "
             "(或落在临时目录的一段简短并发探测脚本) 一次检出可读性/403、字段结构与最新日期, 只把精简摘要带入上下文。"
@@ -52,6 +56,10 @@ _DISCIPLINE_EN = "\n".join(
         (
             "- **Batch independent calls**: Issue independent read/search tool calls in parallel in the same turn; "
             "run sequentially only when a call depends on a prior result."
+        ),
+        (
+            "- For multiple changes to one file, use a single `edit_file` call when it offers `additional_edits`. "
+            "Pass the first replacement normally and put the rest in that list in order."
         ),
         (
             "- **Batch-probe 3+ unfamiliar files or Bases**: When exploring 3 or more unfamiliar files or external "

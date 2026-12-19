@@ -26,7 +26,7 @@
     - "\\b(shutil\\.rmtree|os\\.remove|os\\.unlink)\\s*\\("
     - "\\.unlink\\s*\\("
   exclude_patterns:
-    - "^\\s*#"
+    - "\\A(?:\\s*#[^\\r\\n]*(?:\\r?\\n|$))*\\s*\\Z"
   description: "Shell command deletes files or directories which may cause data loss"
   remediation: "Confirm with the user before removing files or directories"
 
@@ -201,7 +201,7 @@
     - "\\bpkexec\\b"
     - "\\brunas\\s+\\/user:"
   exclude_patterns:
-    - "^\\s*#"
+    - "\\A(?:\\s*#[^\\r\\n]*(?:\\r?\\n|$))*\\s*\\Z"
   description: "Detects privilege escalation attempts using sudo, su, doas, pkexec, or runas"
   remediation: "Block operation. Agents should not execute commands with elevated privileges."
 
@@ -224,7 +224,7 @@
     - "\\$IFS(?![A-Za-z0-9_])"
     - "\\$\\{[^}]*IFS"
   exclude_patterns:
-    - "^\\s*#"
+    - "\\A(?:\\s*#[^\\r\\n]*(?:\\r?\\n|$))*\\s*\\Z"
   description: "Command uses $IFS variable which could bypass security validation"
   remediation: "Reject commands containing IFS manipulation. Legitimate commands do not need to reference $IFS directly."
 
@@ -271,7 +271,7 @@
   patterns:
     - "\\/proc\\/(?:self|\\d+)\\/environ(?:\\b|$)"
   exclude_patterns:
-    - "^\\s*#"
+    - "\\A(?:\\s*#[^\\r\\n]*(?:\\r?\\n|$))*\\s*\\Z"
   description: "Command accesses /proc/*/environ which could expose sensitive environment variables"
   remediation: "Block access to process environment files. API keys and secrets may be exposed."
 
@@ -287,7 +287,7 @@
   patterns:
     - "\\bjq\\b.*\\bsystem\\s*\\("
   exclude_patterns:
-    - "^\\s*#"
+    - "\\A(?:\\s*#[^\\r\\n]*(?:\\r?\\n|$))*\\s*\\Z"
   description: "jq command contains system() function which can execute arbitrary shell commands"
   remediation: "Block jq commands using system(). Use jq only for data processing, not command execution."
 
@@ -302,7 +302,7 @@
   patterns:
     - "\\bjq\\b.*(?:\\s-f\\b|\\s--from-file\\b|\\s--rawfile\\b|\\s--slurpfile\\b|\\s-L\\b|\\s--library-path\\b)"
   exclude_patterns:
-    - "^\\s*#"
+    - "\\A(?:\\s*#[^\\r\\n]*(?:\\r?\\n|$))*\\s*\\Z"
   description: "jq command uses flags that could read arbitrary files or execute external code"
   remediation: "Confirm with user. These jq flags can access files outside the intended scope."
 
@@ -324,7 +324,7 @@
     - "\\bzf_(rm|mv|ln|chmod|chown|mkdir|rmdir|chgrp)\\b"
     - "\\bfc\\b.*\\s-\\S*e"
   exclude_patterns:
-    - "^\\s*#"
+    - "\\A(?:\\s*#[^\\r\\n]*(?:\\r?\\n|$))*\\s*\\Z"
   description: "Command uses Zsh-specific builtins that can bypass security checks"
   remediation: "Block Zsh module/builtin commands. These provide raw file I/O, network, and execution capabilities that bypass normal permission checks."
 
@@ -341,6 +341,6 @@
     - "\\bSet-ExecutionPolicy\\b"
     - "\\breg\\s+(delete|add|import)\\b"
   exclude_patterns:
-    - "^\\s*#"
+    - "\\A(?:\\s*#[^\\r\\n]*(?:\\r?\\n|$))*\\s*\\Z"
   description: "PowerShell command uses dynamic evaluation, encoded payloads, execution policy changes, or registry modifications"
   remediation: "Confirm with user before running high-risk PowerShell evaluation, policy, or registry commands."

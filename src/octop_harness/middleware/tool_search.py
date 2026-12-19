@@ -17,15 +17,19 @@ from langchain.agents.middleware import (
 )
 from langchain.agents.middleware.types import AgentState, OmitFromInput
 from langchain.tools import ToolRuntime
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.config import get_config
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
+from octop_harness.middleware.turn_note import is_synthetic_human_message
+
 _TOOL_SEARCH_NAME = "tool_search"
 _MAX_THREAD_CATALOGS = 2048
+_COMPACT_MCP_THRESHOLD = 15
+_MAX_PRELOADED_TOOLS = 3
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
 _DEFERRED_DESCRIPTION_SUFFIX = "\n\n[Deferred reference: call tool_search before use.]"
@@ -63,6 +67,41 @@ class _DeferredToolInput(BaseModel):
 class _ToolDescriptor(BaseModel):
     name: str
     description: str
+    preloaded: bool = False
+
+
+def _mentioned_tools(request: ModelRequest, names: set[str]) -> set[str]:
+    """Offer explicitly named schemas first, then relevant help and capability lookups."""
+    if not names:
+        return set()
+    latest = next(
+        (m for m in reversed(request.messages) if isinstance(m, HumanMessage) and not is_synthetic_human_message(m)),
+        None,
+    )
+    if latest is None:
+        return set()
+    text = latest.text
+    mentions = re.findall(r"[A-Za-z0-9_-]{4,}", text)
+    result: set[str] = set()
+    for word in dict.fromkeys(mentions):
+        if word in names:
+            result.add(word)
+        else:
+            matches = [name for name in names if name.endswith(f"_{word}")]
+            if len(matches) == 1:
+                result.add(matches[0])
+        if len(result) == _MAX_PRELOADED_TOOLS:
+            return result
+
+    suffixes: list[str] = []
+    if re.search(r"能力清单|支持哪些|有什么功能|能做什么|哪些能力|\bcapabilities\b", text, re.IGNORECASE):
+        suffixes.append("_capabilities")
+    if re.search(r"使用帮助|怎么用|用法|查看帮助|\b(?:usage|help)\b", text, re.IGNORECASE):
+        suffixes.append("_help")
+    if suffixes:
+        candidates = sorted(name for name in names - result if name.endswith(tuple(suffixes)))
+        result.update(candidates[: _MAX_PRELOADED_TOOLS - len(result)])
+    return result
 
 
 def _thread_key(config: Mapping[str, Any] | None) -> str | None:
@@ -265,13 +304,31 @@ class ToolSearchMiddleware(AgentMiddleware[ClientToolSearchState, Any]):
             else:
                 eager.append(tool)
 
-        self._remember_catalog(self._request_thread_key(), selected)
-        loaded = _loaded_names(request.state)
+        # A placeholder per remote tool still pays the provider's function
+        # schema overhead and repeats the entire description on every step.
+        # Keep the index request-local so concurrent selections stay isolated.
+        compact = selected.keys() & self._mcp_tool_names
+        if len(compact) <= _COMPACT_MCP_THRESHOLD:
+            compact.clear()
+        preloaded = _mentioned_tools(request, compact)
+        self._remember_catalog(self._request_thread_key(), selected, preloaded)
+        loaded = _loaded_names(request.state) | preloaded
+        indexed = compact - loaded
         deferred_tools = [
             _make_eager(selected[name]) if name in loaded else self._deferred_reference(selected[name])
             for name in sorted(selected)
+            if name not in indexed
         ]
         search_tools = self.tools if selected else []
+        if indexed:
+            entries = [
+                f"{name} {' '.join((selected[name].description or '')[:60].split())}" for name in sorted(indexed)
+            ]
+            description = (
+                "Load a tool by exact name or capability keywords (Chinese or English). "
+                "Search before calling a listed tool. Available for this turn:\n" + "\n".join(entries)
+            )
+            search_tools = [self.tools[0].model_copy(update={"description": description})]
         return request.override(tools=[*eager, *search_tools, *deferred_tools, *provider_tools])
 
     def _request_thread_key(self) -> str | None:
@@ -323,11 +380,12 @@ class ToolSearchMiddleware(AgentMiddleware[ClientToolSearchState, Any]):
             }
         )
 
-    def _remember_catalog(self, thread_key: str | None, tools: Mapping[str, BaseTool]) -> None:
+    def _remember_catalog(self, thread_key: str | None, tools: Mapping[str, BaseTool], preloaded: set[str]) -> None:
         if thread_key is None:
             return
         catalog = {
-            name: _ToolDescriptor(name=name, description=(tool.description or "")[:320]) for name, tool in tools.items()
+            name: _ToolDescriptor(name=name, description=(tool.description or "")[:320], preloaded=name in preloaded)
+            for name, tool in tools.items()
         }
         with self._catalog_lock:
             self._catalogs[thread_key] = catalog
@@ -364,11 +422,15 @@ class ToolSearchMiddleware(AgentMiddleware[ClientToolSearchState, Any]):
         runtime: ToolRuntime[Any, ClientToolSearchState],
     ) -> Command[Any]:
         catalog = self._catalog(_thread_key(runtime.config))
-        ranked = sorted(
-            ((_search_score(query, descriptor), descriptor) for descriptor in catalog.values()),
-            key=lambda item: (-item[0], item[1].name),
-        )
-        matches = [descriptor for score, descriptor in ranked if score > 0][:max_results]
+        exact = catalog.get(query.strip())
+        if exact is not None:
+            matches = [exact]
+        else:
+            ranked = sorted(
+                ((_search_score(query, descriptor), descriptor) for descriptor in catalog.values()),
+                key=lambda item: (-item[0], item[1].name),
+            )
+            matches = [descriptor for score, descriptor in ranked if score > 0][:max_results]
         if matches:
             lines = ["Loaded tools:"]
             lines.extend(f"- {item.name}: {item.description}" for item in matches)
@@ -399,7 +461,7 @@ class ToolSearchMiddleware(AgentMiddleware[ClientToolSearchState, Any]):
             deferred = True
         if not deferred:
             return None
-        if name in catalog and name in _loaded_names(request.state):
+        if name in catalog and (catalog[name].preloaded or name in _loaded_names(request.state)):
             return None
         tool_call_id = str(request.tool_call.get("id", ""))
         if name in catalog:

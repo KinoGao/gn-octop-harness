@@ -205,7 +205,7 @@ class TestHarnessAgentGraph:
 
         subagents = captured.get("subagents")
         assert subagents is not None
-        assert len(subagents) == 1
+        assert [s["name"] for s in subagents if s["name"] != "general-purpose"] == ["helper"]
         assert subagents[0]["description"] == "override"
 
     def test_subagents_auto_load_false_uses_config_only(self, tmp_path: Path) -> None:
@@ -236,8 +236,7 @@ class TestHarnessAgentGraph:
 
         subagents = captured.get("subagents")
         assert subagents is not None
-        assert len(subagents) == 1
-        assert subagents[0]["name"] == "code"
+        assert [s["name"] for s in subagents if s["name"] != "general-purpose"] == ["code"]
 
 
 class TestSubagentSummaries:

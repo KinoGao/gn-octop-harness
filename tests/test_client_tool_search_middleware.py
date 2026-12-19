@@ -425,3 +425,94 @@ def test_mcp_auto_defer_threshold_triggers_only_when_visible_mcp_exceeds_limit()
     ]
     assert many_tools[1].args == {}
     assert "Deferred reference" in many_tools[1].description
+
+
+def test_large_mcp_catalog_is_compact_searchable_and_scoped_to_current_turn() -> None:
+    tools = [_prompt_tool(f"canvas_draw_{i}") for i in range(68)]
+    tools[6].description = "绘制流程图 " + "extra details " * 500
+    other = _prompt_tool("calendar_events")
+    middleware = ClientToolSearchMiddleware(
+        deferred_tools=frozenset(),
+        mcp_tool_names=frozenset(t.name for t in [*tools, other]),
+        defer_mcp_tools_threshold=15,
+    )
+    initial = _capture_tools(middleware, _request(tools))
+    assert [tool.name for tool in initial] == ["tool_search"]
+    assert all(tool.name in initial[0].description for tool in tools)
+    assert "calendar_events" not in initial[0].description
+    assert "extra details " * 6 not in initial[0].description
+    result = middleware._search("绘制流程图", 1, _runtime())
+    assert cast(dict[str, Any], result.update)["loaded_tool_names"] == ["canvas_draw_6"]
+    result = middleware._search("canvas_draw_6", 3, _runtime())
+    assert cast(dict[str, Any], result.update)["loaded_tool_names"] == ["canvas_draw_6"]
+    loaded = _capture_tools(middleware, _request(tools, loaded=["canvas_draw_6"]))
+    assert [tool.name for tool in loaded] == ["tool_search", "canvas_draw_6"]
+    assert "prompt" in loaded[1].args
+    assert loaded[1].description == tools[6].description
+    switched = _capture_tools(middleware, _request([other], loaded=["canvas_draw_6"]))
+    assert [tool.name for tool in switched] == ["calendar_events"]
+    assert not middleware._catalog("thread-1")
+    assert "canvas_draw_6" not in middleware.tools[0].description
+
+
+def test_explicit_mcp_name_avoids_search_round_trip_only_for_this_turn() -> None:
+    tools = [_prompt_tool(f"canvas_draw_{i}") for i in range(24)]
+    middleware = ClientToolSearchMiddleware(
+        deferred_tools=frozenset(), mcp_tool_names=frozenset(t.name for t in tools), defer_mcp_tools=True
+    )
+    request = _request(tools).override(
+        messages=[
+            HumanMessage("canvas_draw_1"),
+            AIMessage("canvas_draw_2"),
+            HumanMessage("请用 draw_6 执行"),
+            HumanMessage("draw_3 draw_4 draw_5", additional_kwargs={"_octop_turn_note": True}),
+            AIMessage(""),
+            ToolMessage("draw_7", tool_call_id="previous"),
+            HumanMessage("draw_8", additional_kwargs={"lc_source": "summarization"}),
+        ]
+    )
+    offered = _capture_tools(middleware, request)
+    assert [t.name for t in offered] == ["tool_search", "canvas_draw_6"]
+    assert "prompt" in offered[1].args
+    call = ToolCallRequest(
+        tool_call={"name": "canvas_draw_6", "args": {}, "id": "a", "type": "tool_call"},
+        tool=tools[6],
+        state={},
+        runtime=cast(Any, _runtime()),
+    )
+    assert middleware._unloaded_error(call) is None
+    _capture_tools(middleware, _request(tools))
+    assert middleware._unloaded_error(call) is not None
+
+
+@pytest.mark.parametrize(
+    ("question", "expected"),
+    [
+        ("支持哪些能力", ["canvas_list_capabilities", "canvas_session_capabilities"]),
+        ("What are its capabilities?", ["canvas_list_capabilities", "canvas_session_capabilities"]),
+        ("查一下待办的使用帮助", ["calendar_help"]),
+        ("待办怎么用", ["calendar_help"]),
+        ("Show me the usage", ["calendar_help"]),
+        ("今天的待办有几个", []),
+        ("draw_4 draw_2 draw_1 支持哪些能力", ["canvas_draw_1", "canvas_draw_2", "canvas_draw_4"]),
+    ],
+)
+def test_preloads_visible_help_schemas_for_current_user_question(question: str, expected: list[str]) -> None:
+    tools = [_prompt_tool(f"canvas_draw_{i}") for i in range(16)]
+    for name in ("canvas_list_capabilities", "canvas_session_capabilities", "calendar_help"):
+        tools.append(_prompt_tool(name))
+    middleware = ClientToolSearchMiddleware(
+        deferred_tools=frozenset(),
+        mcp_tool_names=frozenset(t.name for t in tools) | {"hidden_help"},
+        defer_mcp_tools=True,
+    )
+    request = _request(tools).override(
+        messages=[
+            HumanMessage("使用帮助"),
+            HumanMessage(question),
+            HumanMessage("能力清单", additional_kwargs={"_octop_turn_note": True}),
+        ]
+    )
+    offered = _capture_tools(middleware, request)
+    assert [t.name for t in offered] == ["tool_search", *expected]
+    assert all("prompt" in t.args for t in offered[1:])

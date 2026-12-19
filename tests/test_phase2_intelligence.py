@@ -192,7 +192,10 @@ Check carefully.
     assert spec.get("response_format") == {"type": "object", "properties": {"verdict": {"type": "string"}}}
 
 
-def test_subagent_inherits_only_readonly_mcp_with_guard_middleware_and_resolves_role_model(tmp_path: Path) -> None:
+@pytest.mark.parametrize("auto_load", [True, False])
+def test_subagent_inherits_only_readonly_mcp_with_guard_middleware_and_resolves_role_model(
+    tmp_path: Path, auto_load: bool
+) -> None:
     agents_dir = tmp_path / "agents"
     agents_dir.mkdir()
     (agents_dir / "explorer.md").write_text(
@@ -208,6 +211,7 @@ def test_subagent_inherits_only_readonly_mcp_with_guard_middleware_and_resolves_
         providers=[_provider()],
         default_model="p/main",
         role_bindings={"explorer": "p/fast"},
+        subagents_auto_load=auto_load,
         mcp_server_configs={"ding": {"transport": "stdio", "command": "echo"}},
         memory_enabled=False,
         checkpointer=False,
@@ -231,13 +235,16 @@ def test_subagent_inherits_only_readonly_mcp_with_guard_middleware_and_resolves_
     ):
         HarnessAgent(cfg)
 
-    sub = captured["subagents"][0]
-    tool_names = [getattr(t, "name", "") for t in sub["tools"]]
-    assert "current_time" in tool_names
-    assert "ding_search" in tool_names
-    assert "ding_post" not in tool_names
-    assert sub["model"] is models_by_ref["p/fast"]
-    assert any(isinstance(mw, MCPToolMiddleware) for mw in sub.get("middleware", []))
+    if auto_load:
+        assert captured["subagents"][0]["model"] is models_by_ref["p/fast"]
+    assert any(sub["name"] == "general-purpose" for sub in captured["subagents"])
+    for sub in captured["subagents"]:
+        tool_names = [getattr(t, "name", "") for t in sub["tools"]]
+        assert "current_time" in tool_names
+        assert "ding_search" in tool_names
+        assert "ding_post" not in tool_names
+        assert any(isinstance(mw, MCPToolMiddleware) for mw in sub["middleware"])
+        assert any(mw.name == "FilesystemGuardMiddleware" for mw in sub["middleware"])
 
 
 # ---------------------------------------------------------------------------

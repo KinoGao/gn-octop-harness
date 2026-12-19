@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -52,7 +53,53 @@ def is_skill_enabled(
     return slug not in skills_disabled and display_name not in skills_disabled
 
 
-def _parse_skill_frontmatter(text: str) -> tuple[dict[str, Any], str]:
+_FRONTMATTER = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n", re.DOTALL)
+_QUOTED_CONTINUATION = re.compile(r'^(description:[ \t]+"[^\n]+")[ \t]*\n[ \t]+([^#\s][^\n]*)$', re.MULTILINE)
+
+
+def normalize_imported_skill(text: str, slug: str) -> str:
+    """Read legacy SkillHub workflows and split descriptions without rewriting the source."""
+    header = _FRONTMATTER.match(text)
+    if not header:
+        return text
+    raw = header[1].replace("\r\n", "\n")
+    extra = _QUOTED_CONTINUATION.search(raw)
+    if "sub_scene:" not in raw and not extra:
+        return text
+    continuation = ""
+    if extra:
+        # A quoted scalar cannot be continued on the next indented line.
+        continuation = extra[2].strip()
+        if ": " not in continuation and not continuation.endswith(":") and not continuation.startswith("- "):
+            raw = raw[: extra.end(1)] + raw[extra.end() :]
+    try:
+        meta = yaml.safe_load(raw)
+    except yaml.YAMLError:
+        return text
+    if not isinstance(meta, dict) or meta.get("removed"):
+        return text
+    body = text[header.end() :].lstrip("\r\n")
+    if extra and isinstance(meta.get("description"), str):
+        meta["description"] += " " + continuation
+    elif (
+        meta.get("scene")
+        and meta.get("sub_scene")
+        and slug == f"{meta['scene']}-{meta['sub_scene']}"
+        and isinstance(meta.get("skills"), list)
+        and meta["skills"]
+        and "name" not in meta
+        and "description" not in meta
+        and body.startswith("# ")
+    ):
+        meta["name"] = slug
+        meta["description"] = body.split("\n", 1)[0][2:].strip()
+    else:
+        return text
+    return f"---\n{yaml.safe_dump(meta, allow_unicode=True, sort_keys=False)}---\n\n{body}"
+
+
+def _parse_skill_frontmatter(text: str, slug: str) -> tuple[dict[str, Any], str]:
+    text = normalize_imported_skill(text, slug).replace("\r\n", "\n")
     if not text.startswith("---\n"):
         return {}, text
     end = text.find("\n---", 4)
@@ -157,7 +204,7 @@ async def _collect_skills_from_root(
                 root_prefix,
             )
             continue
-        meta, _body = _parse_skill_frontmatter(manifest)
+        meta, _body = _parse_skill_frontmatter(manifest, slug)
         if meta.get("removed"):
             continue
         display_name = str(meta.get("name") or slug)

@@ -197,7 +197,7 @@ class WindowsCDriveGuardian:
         if not raw_command:
             return []
         command = str(raw_command)
-        if command.lstrip().startswith("#"):
+        if all(not line.strip() or line.lstrip().startswith("#") for line in command.splitlines()):
             return []
 
         has_mutation = _has_write_or_delete_intent(command)

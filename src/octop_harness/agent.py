@@ -1492,7 +1492,9 @@ class HarnessAgent:
             browser_use,
             build_desktop_screenshot_tool(self._workspace),
             build_send_file_to_user_tool(self._workspace),
-            build_batch_probe_files_tool(self._workspace),
+            build_batch_probe_files_tool(
+                self._workspace, permissions=cfg.permissions, skills_disabled=cfg.skills_disabled
+            ),
             *build_env_file_tools(self._workspace),
         ]
         tools.extend(load_web_search_tools(cfg.web_search_tools))
@@ -1569,8 +1571,8 @@ class HarnessAgent:
         """Assemble the middleware chain in declared execution order.
 
         Order: bootstrap (front-loaded) → router → model_settings → session_header →
-        skill_filter → tool_guard → filesystem_guard (outside-root
-        soft-fail; deny rules when permissions + execution backend) → mcp_tools →
+        filesystem_guard (path resolution, outside-root soft-fail; deny rules
+        when permissions + execution backend) → skill_filter → tool_guard → mcp_tools →
         retry → pii → media_offload → checkpoint_ts → memory → user middleware → team →
         conversation_mode → tools_filter → task_reliability → mcp_tool_error →
         decision (only when enabled) → tool search → task tool ordering → refusal passthrough → context_usage.
@@ -1591,8 +1593,26 @@ class HarnessAgent:
             ModelRouterMiddleware(cfg, self._model_factory, get_protocol=self._get_protocol),
             ModelSettingsMiddleware(),
             SessionHeaderMiddleware(),
-            SkillFilterMiddleware(config=cfg),
         ]
+
+        from octop_harness.middleware.filesystem_guard import FilesystemGuardMiddleware
+
+        fs_permissions = list(cfg.permissions) if cfg.permissions and spec_supports_execution(cfg.backend) else []
+        root_dir, _virtual = self._peek_backend_mount()
+        chain.append(
+            FilesystemGuardMiddleware(
+                fs_permissions,
+                batch_permissions=list(cfg.permissions or ()),
+                root_dir=root_dir,
+                workspace_dir=cfg.workspace_dir,
+                workspace=self._workspace,
+                protect_user_memory=manual_documents_locked(
+                    memory_enabled=cfg.memory_enabled,
+                    policy=cfg.manual_document_policy,
+                ),
+            )
+        )
+        chain.append(SkillFilterMiddleware(config=cfg))
 
         if cfg.tool_guard_enabled:
             from octop_harness.middleware.tool_guard import ToolGuardMiddleware
@@ -1609,25 +1629,6 @@ class HarnessAgent:
                     allowed_roots=allowed_roots,
                 )
             )
-
-        # Filesystem tool boundary: always soften outside-root ValueError; apply
-        # deny rules only when permissions are set on an execution backend.
-        from octop_harness.middleware.filesystem_guard import FilesystemGuardMiddleware
-
-        fs_permissions = list(cfg.permissions) if cfg.permissions and spec_supports_execution(cfg.backend) else []
-        root_dir, _virtual = self._peek_backend_mount()
-        chain.append(
-            FilesystemGuardMiddleware(
-                fs_permissions,
-                root_dir=root_dir,
-                workspace_dir=cfg.workspace_dir,
-                workspace=self._workspace,
-                protect_user_memory=manual_documents_locked(
-                    memory_enabled=cfg.memory_enabled,
-                    policy=cfg.manual_document_policy,
-                ),
-            )
-        )
 
         if cfg.mcp_server_configs:
             chain.append(
@@ -1758,10 +1759,10 @@ class HarnessAgent:
                     workspace=self._workspace,
                 )
             )
-        if cfg.hashline_edit_enabled:
-            items.append(HashlineEditMiddleware(backend=self._backend))
         items.append(TaskReliabilityMiddleware())
         items.append(McpToolErrorMiddleware())
+        if cfg.hashline_edit_enabled:
+            items.append(HashlineEditMiddleware(backend=self._backend))
         return items
 
     def _build_tail_middleware(self) -> list[Any]:
@@ -1876,29 +1877,34 @@ class HarnessAgent:
                 logger.warning("Failed to resolve subagent model %r; keeping raw spec", spec, exc_info=True)
         return raw_model
 
-    def _resolve_subagents(self, *, parent_tools: list[Any] | None = None) -> list[Any]:
+    def _resolve_subagents(
+        self, *, parent_tools: list[Any] | None = None, fallback: dict[str, Any] | None = None
+    ) -> list[Any]:
         """Merge workspace markdown subagents with config overrides."""
         from octop_harness.mcp import filter_tools_for_mcp_servers, is_readonly_tool
         from octop_harness.subagents.loader import load_subagents_from_workspace, merge_subagents
 
         cfg = self._config
         config_specs = list(cfg.subagents or [])
-        specs: list[Any]
-        if not cfg.subagents_auto_load:
-            specs = [dict(spec) for spec in config_specs]
-            self._fork_compact_bindings = self._install_fork_compact_tools(specs)
-            return specs
-        loaded = load_subagents_from_workspace(
-            self._workspace,
-            subagents_path=cfg.subagents_path,
-            parent_tools=parent_tools,
-        )
-        specs = merge_subagents(loaded, config_specs)
+        loaded = []
+        if cfg.subagents_auto_load:
+            loaded = load_subagents_from_workspace(
+                self._workspace,
+                subagents_path=cfg.subagents_path,
+                parent_tools=parent_tools,
+            )
+        specs: list[Any] = [dict(spec) for spec in merge_subagents(loaded, config_specs)]
+        # Deep Agents creates a default child with every parent tool when no
+        # general-purpose spec exists. Apply the same selection to that child.
+        if fallback and not any(spec.get("name") == fallback["name"] for spec in specs):
+            specs.append(fallback)
         mcp_names = self._mcp_tool_name_set
         server_names = frozenset(cfg.mcp_server_configs)
         from octop_harness.middleware.model_router import ModelRouterMiddleware, PinnedModelRouterMiddleware
 
         for spec in specs:
+            if "runnable" in spec or "graph_id" in spec:
+                continue
             if "model" in spec:
                 spec["model"] = self._resolve_subagent_model(spec["model"])
             if spec.get("mode") == "fork" and spec.get("model") is not None:
@@ -1910,12 +1916,9 @@ class HarnessAgent:
             # still resolve and reassign it so the gated set is pinned on the
             # spec instead of leaking the full compiled graph.
             raw = spec.get("tools")
-            if raw is None:
-                if parent_tools is None:
-                    continue
-                base: list[Any] = list(parent_tools)
-            else:
-                base = list(raw)
+            if raw is None and parent_tools is None:
+                continue
+            base = list(parent_tools or ()) if raw is None else list(raw)
             non_mcp = filter_tools_for_mcp_servers(
                 base,
                 mcp_tool_names=mcp_names,
@@ -1980,6 +1983,30 @@ class HarnessAgent:
                 bindings.append((index, None if isinstance(model, str) else model, compact_mw))
             index += 1
         return bindings
+
+    def _graph_subagents(self, tools: list[Any], middleware: list[Any], skills: list[str]) -> list[Any]:
+        """Give standalone children the shell, tool filters and readback tracking of their parent."""
+        from deepagents.middleware.subagents import GENERAL_PURPOSE_SUBAGENT
+
+        from octop_harness.middleware.conversation_mode import ConversationModeMiddleware
+        from octop_harness.middleware.filesystem_guard import FilesystemGuardMiddleware
+        from octop_harness.middleware.task_reliability import TaskReliabilityMiddleware
+
+        shell = getattr(self._backend, "default", self._backend)
+        fallback = None
+        if self._mcp_tool_name_set or bool(getattr(shell, "windows_shell_description", "")):
+            fallback = {**GENERAL_PURPOSE_SUBAGENT, "skills": skills}
+        specs = self._resolve_subagents(parent_tools=tools, fallback=fallback)
+        shared = (FilesystemGuardMiddleware, ConversationModeMiddleware, ToolsFilterMiddleware)
+        for spec in specs:
+            if spec.get("mode") == "fork" or "runnable" in spec or "graph_id" in spec:
+                continue
+            child = list(spec.get("middleware") or [])
+            guards: list[Any] = [item for item in middleware if isinstance(item, shared)]
+            if any(isinstance(item, MCPToolMiddleware) for item in child):
+                guards.extend(item for item in middleware if isinstance(item, TaskReliabilityMiddleware))
+            spec["middleware"] = list({item.name: item for item in [*child, *guards]}.values())
+        return specs
 
     def _build_graph(
         self,
@@ -2056,7 +2083,7 @@ class HarnessAgent:
             + "\n\n"
             + render_slash_skill_prompt(language=cfg.language)
         ).strip()
-        resolved_subagents = self._resolve_subagents(parent_tools=tools)
+        resolved_subagents = self._graph_subagents(tools, middleware, skills)
         if resolved_subagents:
             kwargs["subagents"] = resolved_subagents
         if skills:

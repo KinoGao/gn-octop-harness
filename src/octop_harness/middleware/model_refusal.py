@@ -5,9 +5,29 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 
 from langchain.agents.middleware import ModelRefusalMiddleware, ModelRequest, ModelResponse
+from langchain_core.messages import AIMessage
 
 from octop_harness.middleware.context_usage import record_outbound_request
 from octop_harness.middleware.decision import finalize_decision_skill_prompt
+
+
+def _check_reply(response: ModelResponse) -> ModelResponse:
+    """Let the existing model retry policy handle a turn with no usable output."""
+    if response.structured_response is not None or len(response.result) != 1:
+        return response
+    message = response.result[0]
+    if not isinstance(message, AIMessage) or message.tool_calls or message.invalid_tool_calls:
+        return response
+    # Preserve provider-specific outputs such as refusals, audio and native tools.
+    if message.additional_kwargs.keys() - {"reasoning_content", "context_usage"}:
+        return response
+    finish = message.response_metadata.get("finish_reason")
+    content = message.content.strip() if isinstance(message.content, str) else message.content
+    if not content and (
+        finish in ("length", "stop") or (finish is None and message.additional_kwargs.get("reasoning_content"))
+    ):
+        raise RuntimeError(f"Model returned an empty reply without a tool call (finish_reason={finish})")
+    return response
 
 
 class RefusalPassthroughMiddleware(ModelRefusalMiddleware):
@@ -34,7 +54,7 @@ class RefusalPassthroughMiddleware(ModelRefusalMiddleware):
     ) -> ModelResponse:
         request = finalize_decision_skill_prompt(request)
         record_outbound_request(request)
-        return handler(request)
+        return _check_reply(handler(request))
 
     async def awrap_model_call(
         self,
@@ -43,4 +63,4 @@ class RefusalPassthroughMiddleware(ModelRefusalMiddleware):
     ) -> ModelResponse:
         request = finalize_decision_skill_prompt(request)
         record_outbound_request(request)
-        return await handler(request)
+        return _check_reply(await handler(request))

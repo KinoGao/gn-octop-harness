@@ -12,16 +12,18 @@ turn. This middleware softens those into ``ToolMessage(status="error")``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import posixpath
 import re
 import shlex
 from collections.abc import Awaitable, Callable, Iterable
+from functools import wraps
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from deepagents.backends.utils import validate_path
+from deepagents.backends.utils import perform_string_replacement, validate_path
 from deepagents.middleware.filesystem import (
     DeleteSchema,
     EditFileSchema,
@@ -33,11 +35,12 @@ from deepagents.middleware.filesystem import (
     ReadFileSchema,
     ReadVideoFileSchema,
     WriteFileSchema,
+    _resolve_real_path,
 )
 from langchain.agents.middleware import AgentMiddleware, ModelRequest, ModelResponse
 from langchain_core.messages import ToolMessage
 from langchain_core.messages.tool import ToolCall
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, StructuredTool
 from langgraph.prebuilt.tool_node import ToolCallRequest
 from langgraph.types import Command
 from pydantic import BaseModel, Field
@@ -193,7 +196,7 @@ _BASE_DIR_DESCRIPTION = (
     "Omit for an absolute path or a workspace-relative path."
 )
 _CWD_DESCRIPTION = (
-    "Absolute directory for this command only. "
+    "Prefer a workspace-relative directory for this command only. Use absolute paths only when known. "
     "Pass a file's containing directory when the command must run beside that file. "
     "Omit to run in the workspace. Later commands are unaffected."
 )
@@ -219,7 +222,24 @@ class _WriteFileCallSchema(WriteFileSchema):
     base_dir: str | None = Field(default=None, description=_BASE_DIR_DESCRIPTION)
 
 
-class _EditFileCallSchema(EditFileSchema):
+class _Replacement(BaseModel, extra="forbid"):
+    old_string: str = Field(min_length=1)
+    new_string: str
+    replace_all: bool = False
+
+
+class _BatchEditSchema(EditFileSchema):
+    old_string: str = Field(
+        min_length=1, description="Exact text to replace. Must be unique unless replace_all is true."
+    )
+    additional_edits: list[_Replacement] = Field(
+        default_factory=list,
+        description="For multiple changes in this file, put the remaining replacements here in order. "
+        "All matches are checked before writing once.",
+    )
+
+
+class _EditFileCallSchema(_BatchEditSchema):
     file_path: str = Field(description=_RELATIVE_PATH_DESCRIPTION)
     base_dir: str | None = Field(default=None, description=_BASE_DIR_DESCRIPTION)
 
@@ -283,7 +303,7 @@ def _call_schema_for(tool_name: str, schema: Any) -> type[BaseModel] | None:
     return None
 
 
-def _with_document_base_schema(tool: Any) -> Any:
+def _with_document_base_schema(tool: Any, shell_description: str = "") -> Any:
     """Copy a tool so the model can pass a document-relative base.
 
     The live tool keeps deepagents' schema. Request copies advertise ``base_dir``
@@ -294,12 +314,14 @@ def _with_document_base_schema(tool: Any) -> Any:
     schema = _call_schema_for(str(tool.name or ""), tool.args_schema)
     if schema is None:
         return tool
+    if schema is _ExecuteCallSchema and shell_description:
+        return tool.model_copy(update={"args_schema": schema, "description": shell_description})
     return tool.model_copy(update={"args_schema": schema})
 
 
-def _annotate_filesystem_tools(request: ModelRequest) -> ModelRequest:
+def _annotate_filesystem_tools(request: ModelRequest, shell_description: str = "") -> ModelRequest:
     tools = list(request.tools or [])
-    rewritten = [_with_document_base_schema(tool) for tool in tools]
+    rewritten = [_with_document_base_schema(tool, shell_description) for tool in tools]
     if all(updated is original for updated, original in zip(rewritten, tools, strict=True)):
         return request
     return request.override(tools=rewritten)
@@ -359,13 +381,14 @@ def _path_matches_patterns(path: str, patterns: Iterable[str]) -> bool:
 def _check_fs_permission(
     rules: list[FilesystemPermission],
     operation: Literal["read", "write"],
-    path: str,
+    path: str | Iterable[str],
 ) -> Literal["allow", "deny", "interrupt"]:
-    """First-match path rule — directory roots and symlink aliases included."""
+    """First-match path rule across logical, storage and symlink aliases."""
+    candidates = (path,) if isinstance(path, str) else tuple(path)
     for rule in rules:
         if operation not in rule.operations:
             continue
-        if _path_matches_patterns(path, rule.paths):
+        if any(_path_matches_patterns(candidate, rule.paths) for candidate in candidates):
             return rule.mode
     return "allow"
 
@@ -508,9 +531,11 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
         root_dir: str | Path | None = None,
         workspace_dir: str | Path | None = None,
         workspace: BackendWorkspace | None = None,
+        batch_permissions: list[FilesystemPermission] | None = None,
         protect_user_memory: bool = True,
     ) -> None:
         self._permissions = list(permissions or ())
+        self._batch_permissions = self._permissions if batch_permissions is None else batch_permissions
         self._root_dir = root_dir
         self._workspace_dir = workspace_dir
         self._workspace = workspace
@@ -522,6 +547,10 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
         if workspace is None:
             return None
         return getattr(workspace, "backend", None)
+
+    def _shell_backend(self) -> Any:
+        backend = self._execution_backend()
+        return getattr(backend, "default", backend)
 
     def _uses_virtual_tool_root(self) -> bool:
         """True when filesystem tools address a rootfs, not the host workspace.
@@ -633,7 +662,11 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
                     tool_call_id=call_id,
                     status="error",
                 )
-            args["command"] = f"cd -- {shlex.quote(resolved_cwd)} && {command}"
+            with_cwd = getattr(self._shell_backend(), "command_with_cwd", None)
+            if callable(with_cwd):
+                args["command"] = with_cwd(command, resolved_cwd)
+            else:
+                args["command"] = f"cd -- {shlex.quote(resolved_cwd)} && {command}"
             changed = True
         elif base in _FS_TOOL_OPS:
             base_dir = args.pop("base_dir", None)
@@ -733,6 +766,95 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
             status="error",
         )
 
+    def _batch_edit_request(self, request: ToolCallRequest) -> ToolCallRequest | ToolMessage:
+        """Wrap the native tool so approval, traces and history see only the requested edits."""
+        tool = request.tool
+        params = request.tool_call.get("args") or {}
+        edits = params.get("additional_edits", [])
+        if (
+            edits == []
+            or _tool_base_name(request.tool_call["name"]) != "edit_file"
+            or not isinstance(tool, StructuredTool)
+            or tool.args_schema is not EditFileSchema
+        ):
+            return request
+
+        backend = self._execution_backend()
+        original_sync, original_async = tool.func, tool.coroutine
+
+        def error(message: str) -> ToolMessage:
+            return ToolMessage(content=message, name=tool.name, tool_call_id=request.tool_call["id"], status="error")
+
+        if backend is None or original_sync is None or original_async is None:
+            return error("This tool requires individual edits.")
+        if params.get("start_anchor") or params.get("end_anchor"):
+            return error("Use either anchored editing or additional_edits in a single call.")
+
+        def prepare(args: dict[str, Any]) -> str | ToolMessage:
+            try:
+                path = validate_path(args["file_path"])
+                if self._batch_permissions:
+                    paths = {path, _resolve_real_path(backend, path)}
+                    if self._root_dir and getattr(backend, "virtual_mode", False):
+                        paths.add(str(Path(self._root_dir) / path.lstrip("/")))
+                    for candidate in paths:
+                        for op in ("read", "write"):
+                            if _check_fs_permission(self._batch_permissions, op, candidate) != "allow":
+                                return error(f"Batch edit requires {op} access. Use individual edits for this path.")
+                return path
+            except (ValueError, OSError, RuntimeError):
+                return error("Cannot resolve the batch edit path.")
+
+        def combine(args: dict[str, Any], files: list[Any]) -> ToolMessage | None:
+            if not files or files[0].error or files[0].content is None:
+                return error("Cannot read the file for batch editing.")
+            try:
+                original = files[0].content.decode("utf-8")
+            except UnicodeDecodeError:
+                return error("Batch editing requires a UTF-8 text file.")
+            updated = original.replace("\r\n", "\n").replace("\r", "\n")
+            first = _Replacement(
+                old_string=args["old_string"], new_string=args["new_string"], replace_all=args.get("replace_all", False)
+            )
+            for index, edit in enumerate([first, *args.pop("additional_edits")], 1):
+                result = perform_string_replacement(
+                    updated,
+                    edit.old_string.replace("\r\n", "\n").replace("\r", "\n"),
+                    edit.new_string.replace("\r\n", "\n").replace("\r", "\n"),
+                    edit.replace_all,
+                )
+                if isinstance(result, str):
+                    return error(f"Edit {index} failed. No changes written. {result}")
+                updated, _ = result
+            args.update(old_string=original, new_string=updated, replace_all=False)
+            return None
+
+        def finish(message: ToolMessage) -> ToolMessage:
+            # A concurrent change can make the native tool echo the whole stale
+            # match in its error. Keep the file out of the tool result.
+            if message.status == "error":
+                return error("The batch could not be applied. Read the current file before retrying.")
+            return message.model_copy(update={"content": f"Applied {len(edits) + 1} edits to one file."})
+
+        @wraps(original_sync)
+        def sync_edit(**args: Any) -> ToolMessage:
+            path = prepare(args)
+            if isinstance(path, ToolMessage):
+                return path
+            failure = combine(args, backend.download_files([path]))
+            return failure or finish(original_sync(**args))
+
+        @wraps(original_async)
+        async def async_edit(**args: Any) -> ToolMessage:
+            path = await asyncio.to_thread(prepare, args)
+            if isinstance(path, ToolMessage):
+                return path
+            failure = combine(args, await backend.adownload_files([path]))
+            return failure or finish(await original_async(**args))
+
+        wrapped = tool.model_copy(update={"func": sync_edit, "coroutine": async_edit, "args_schema": _BatchEditSchema})
+        return request.override(tool=wrapped)
+
     def _soften_outside_root(
         self,
         request: ToolCallRequest,
@@ -755,14 +877,16 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
         request: ModelRequest,
         handler: Callable[[ModelRequest], ModelResponse],
     ) -> ModelResponse:
-        return handler(_annotate_filesystem_tools(request))
+        description = getattr(self._shell_backend(), "windows_shell_description", "")
+        return handler(_annotate_filesystem_tools(request, description))
 
     async def awrap_model_call(
         self,
         request: ModelRequest,
         handler: Callable[[ModelRequest], Awaitable[ModelResponse]],
     ) -> ModelResponse:
-        return await handler(_annotate_filesystem_tools(request))
+        description = getattr(self._shell_backend(), "windows_shell_description", "")
+        return await handler(_annotate_filesystem_tools(request, description))
 
     async def awrap_tool_call(
         self,
@@ -777,7 +901,8 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
         if blocked is not None:
             return blocked
         try:
-            return await handler(request)
+            prepared = self._batch_edit_request(request)
+            return prepared if isinstance(prepared, ToolMessage) else await handler(prepared)
         except ValueError as exc:
             softened = self._soften_outside_root(request, exc)
             if softened is not None:
@@ -797,7 +922,8 @@ class FilesystemGuardMiddleware(AgentMiddleware[Any, Any]):
         if blocked is not None:
             return blocked
         try:
-            return handler(request)
+            prepared = self._batch_edit_request(request)
+            return prepared if isinstance(prepared, ToolMessage) else handler(prepared)
         except ValueError as exc:
             softened = self._soften_outside_root(request, exc)
             if softened is not None:

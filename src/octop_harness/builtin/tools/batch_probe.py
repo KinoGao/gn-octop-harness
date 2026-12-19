@@ -17,8 +17,14 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import tool
+from langgraph.types import interrupt
+
+from octop_harness.middleware.filesystem_guard import _check_fs_permission
+from octop_harness.middleware.skill_filter import disabled_skill_block_reason
 
 if TYPE_CHECKING:
+    from deepagents.middleware.filesystem import FilesystemPermission
+
     from octop_harness.backends.workspace import BackendWorkspace
 
 _MAX_FILES_LIMIT = 30
@@ -204,7 +210,7 @@ def _probe_json_doc(text: str) -> dict[str, Any]:
     try:
         parsed = json.loads(text)
     except json.JSONDecodeError as exc:
-        return {"parse_error": str(exc)[:120]}
+        return {"status": "error", "parse_error": str(exc)[:120]}
     if isinstance(parsed, dict):
         return {
             "structure": "object",
@@ -326,15 +332,63 @@ def _discover_directory_files(workspace: BackendWorkspace, directory: str, limit
     return out
 
 
-def build_batch_probe_files_tool(workspace: BackendWorkspace) -> Any:
-    """Return read-only ``batch_probe_files`` bound to *workspace*."""
+def build_batch_probe_files_tool(
+    workspace: BackendWorkspace,
+    *,
+    permissions: list[FilesystemPermission] | None = None,
+    skills_disabled: frozenset[str] = frozenset(),
+) -> Any:
+    """Return read-only ``batch_probe_files`` with workspace read policies.
 
-    @tool
+    Directory discovery and each file are checked before dispatching worker
+    threads. Interrupt rules use the normal approve/reject HITL protocol.
+    """
+
+    def _access_error(path: str) -> dict[str, Any] | None:
+        try:
+            candidates = workspace._read_path_candidates(path)
+        except (OSError, ValueError) as exc:
+            return {"path": path, "status": "forbidden", "error": str(exc)[:160]}
+        for candidate in candidates:
+            reason = disabled_skill_block_reason(
+                candidate, disabled=skills_disabled, system_files_path=workspace.system_files_path
+            )
+            if reason:
+                return {"path": path, "status": "forbidden", "error": reason}
+        mode = _check_fs_permission(permissions or [], "read", candidates)
+        if mode == "allow":
+            return None
+        if mode == "interrupt":
+            response = interrupt(
+                {
+                    "action_requests": [
+                        {
+                            "name": "batch_probe_files",
+                            "args": {"paths": [path]},
+                            "description": f"Approve filesystem read access to {path!r}.",
+                        }
+                    ],
+                    "review_configs": [
+                        {"action_name": "batch_probe_files", "allowed_decisions": ["approve", "reject"]}
+                    ],
+                }
+            )
+            decisions = response.get("decisions") if isinstance(response, dict) else None
+            if (
+                isinstance(decisions, list)
+                and len(decisions) == 1
+                and isinstance(decisions[0], dict)
+                and decisions[0].get("type") == "approve"
+            ):
+                return None
+        return {"path": path, "status": "forbidden", "error": f"Error: permission denied for read on {path}"}
+
+    @tool(response_format="content_and_artifact")
     async def batch_probe_files(
         paths: list[str] | None = None,
         directory: str | None = None,
         max_files: int = 20,
-    ) -> str:
+    ) -> tuple[str, dict[str, Any]]:
         """Concurrently probe multiple workspace files and return ONLY a compact summary table.
 
         Use this instead of looping ``read_file`` when inspecting 3+ unfamiliar files
@@ -349,6 +403,7 @@ def build_batch_probe_files_tool(workspace: BackendWorkspace) -> Any:
         """
         cap = max(1, min(int(max_files or 20), _MAX_FILES_LIMIT))
         targets: list[str] = []
+        directory_error: dict[str, Any] | None = None
         if paths:
             seen: set[str] = set()
             for p in paths:
@@ -358,22 +413,27 @@ def build_batch_probe_files_tool(workspace: BackendWorkspace) -> Any:
                     targets.append(text)
                     if len(targets) >= cap:
                         break
-        elif directory is not None:
-            targets = await asyncio.to_thread(_discover_directory_files, workspace, directory, cap)
         else:
-            targets = await asyncio.to_thread(_discover_directory_files, workspace, ".", cap)
-
-        if not targets:
-            return json.dumps({"probed": 0, "readable": 0, "files": []}, ensure_ascii=False)
+            search_dir = directory or "."
+            directory_error = _access_error(search_dir)
+            if directory_error is None:
+                targets = await asyncio.to_thread(_discover_directory_files, workspace, search_dir, cap)
 
         sem = asyncio.Semaphore(_MAX_CONCURRENCY)
+        checked = [(path, _access_error(path)) for path in targets]
 
-        async def _run(p: str) -> dict[str, Any]:
+        async def _run(p: str, denied: dict[str, Any] | None) -> dict[str, Any]:
+            if denied is not None:
+                return denied
             async with sem:
                 return await asyncio.to_thread(_probe_single, workspace, p)
 
-        results = list(await asyncio.gather(*(_run(p) for p in targets)))
+        results = list(await asyncio.gather(*(_run(path, denied) for path, denied in checked)))
+        if directory_error is not None:
+            results.append(directory_error)
+        success = bool(results) and all(result.get("status") == "ok" for result in results)
         summary = {
+            "status": "success" if success else "error",
             "probed": len(results),
             "readable": sum(1 for r in results if r.get("status") == "ok"),
             "forbidden": sum(1 for r in results if r.get("status") == "forbidden"),
@@ -384,8 +444,9 @@ def build_batch_probe_files_tool(workspace: BackendWorkspace) -> Any:
         encoded = json.dumps(summary, ensure_ascii=False)
         if len(encoded) > _MAX_RESULT_CHARS:
             encoded = encoded[:_MAX_RESULT_CHARS] + "\n... (batch_probe_files summary truncated)"
-        return encoded
+        return encoded, {"outcome": "success" if success else "error"}
 
+    batch_probe_files.metadata = {"read_only": True}
     batch_probe_files.handle_tool_error = str
     return batch_probe_files
 

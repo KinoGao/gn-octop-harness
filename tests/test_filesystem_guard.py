@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from deepagents.middleware.filesystem import (
+    EditFileSchema,
     ExecuteSchema,
     FilesystemPermission,
     GlobSchema,
@@ -297,7 +298,9 @@ def test_model_request_advertises_relative_paths_and_document_base() -> None:
         lambda pattern, path=None: pattern,
     )
     other = _schema_tool("current_time", ReadFileSchema, lambda file_path, offset=0, limit=100: file_path)
-    request = ModelRequest(model=object(), messages=[], tools=[read_file, read_video, execute, glob, other])  # type: ignore[arg-type]
+    edit = _schema_tool("edit_file", EditFileSchema, lambda file_path, old_string, new_string: file_path)
+    tools = [read_file, read_video, execute, glob, other, edit]
+    request = ModelRequest(model=object(), messages=[], tools=tools)  # type: ignore[arg-type]
     seen: list[ModelRequest] = []
 
     def handler(item: ModelRequest) -> ModelResponse:
@@ -309,6 +312,9 @@ def test_model_request_advertises_relative_paths_and_document_base() -> None:
     assert len(seen) == 1
     advertised = seen[0].tools
     assert advertised[4] is other
+    edit_schema = _json_schema(advertised[5])
+    assert "additional_edits" in edit_schema["properties"]
+    assert "additional_edits" not in edit_schema["required"]
     read_schema = _json_schema(advertised[0])
     video_schema = _json_schema(advertised[1])
     execute_schema = _json_schema(advertised[2])

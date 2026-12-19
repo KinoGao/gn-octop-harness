@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 from deepagents import create_deep_agent
 from deepagents.backends import FilesystemBackend
+from langchain.agents.middleware import ModelRequest, ModelResponse
 from langchain_core.exceptions import ModelRefusalError
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
@@ -23,6 +24,7 @@ from octop_harness.config import HarnessAgentConfig
 from octop_harness.context_usage import CONTEXT_USAGE_KEY, message_content_text, partition_system_prompt_segments
 from octop_harness.decision.config import DecisionConfig
 from octop_harness.middleware.model_refusal import RefusalPassthroughMiddleware
+from octop_harness.middleware.model_retry import ModelRetryMiddleware
 from octop_harness.middleware.skill_filter import SkillFilterMiddleware
 
 
@@ -63,6 +65,58 @@ async def test_refusal_stays_a_reply(tmp_path: Path) -> None:
     last = result["messages"][-1]
     assert isinstance(last, AIMessage)
     assert last.additional_kwargs["refusal"] == "I can't help with that."
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finish", ["length", "stop"])
+async def test_empty_model_step_retries_without_replaying_tools(tmp_path: Path, finish: str) -> None:
+    executions: list[str] = []
+
+    def lookup() -> str:
+        """Read the test value."""
+        executions.append("lookup")
+        return "found"
+
+    call = AIMessage(content="", tool_calls=[{"name": "lookup", "args": {}, "id": "call-id"}])
+    empty = AIMessage(
+        content="",
+        additional_kwargs={"reasoning_content": "thinking"} if finish == "stop" else {},
+        response_metadata={"finish_reason": finish},
+    )
+    model = _Model(responses=[call, empty, AIMessage(content="found")])
+    graph = create_deep_agent(
+        model=model,
+        tools=[lookup],
+        middleware=[
+            ModelRetryMiddleware(max_retries=1, initial_delay=0, on_failure="error"),
+            RefusalPassthroughMiddleware(),
+        ],
+        backend=FilesystemBackend(root_dir=str(tmp_path), virtual_mode=True),
+    )
+    result = await graph.ainvoke({"messages": [HumanMessage(content="look it up")]})
+    assert result["messages"][-1].text == "found"
+    assert len(model.seen) == 3
+    assert executions == ["lookup"]
+
+
+def test_empty_response_guard_respects_retry_budget_and_non_text_outputs() -> None:
+    guard = RefusalPassthroughMiddleware()
+    request = ModelRequest(model=_Model(responses=[]), messages=[], state={"messages": []})
+    empty = AIMessage(content=" ", response_metadata={"finish_reason": "length"})
+    with pytest.raises(RuntimeError, match="empty"):
+        guard.wrap_model_call(request, lambda _: ModelResponse(result=[empty]))
+
+    for valid in [
+        ModelResponse(result=[_refusal()]),
+        ModelResponse(result=[AIMessage(content="", response_metadata={"finish_reason": "content_filter"})]),
+        ModelResponse(result=[AIMessage(content="", additional_kwargs={"audio": {"id": "clip"}})]),
+        ModelResponse(result=[empty], structured_response={}),
+    ]:
+
+        def respond(_: ModelRequest, response: ModelResponse = valid) -> ModelResponse:
+            return response
+
+        assert guard.wrap_model_call(request, respond) is valid
 
 
 @pytest.mark.asyncio

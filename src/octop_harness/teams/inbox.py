@@ -16,6 +16,7 @@ import asyncio
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
+from contextvars import Context, copy_context
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -83,7 +84,7 @@ class HarnessAgentInboxManager:
         self._invoke_target = invoke_target
         self._max_concurrency = max_concurrency
         self._messages: dict[str, InboxMessage] = {}
-        self._queue: asyncio.Queue[str | None] = asyncio.Queue()
+        self._queue: asyncio.Queue[tuple[str, Context] | None] = asyncio.Queue()
         self._worker: asyncio.Task[None] | None = None
         self._semaphore: asyncio.Semaphore | None = None
         self._tasks: dict[str, asyncio.Task[None]] = {}
@@ -121,7 +122,7 @@ class HarnessAgentInboxManager:
             original_user_prompt=original_user_prompt,
             metadata=dict(metadata or {}),
         )
-        self._queue.put_nowait(mid)
+        self._queue.put_nowait((mid, copy_context()))
         return mid
 
     def get(self, inbox_id: str) -> InboxMessage | None:
@@ -155,7 +156,8 @@ class HarnessAgentInboxManager:
 
     def start(self) -> None:
         if self._worker is None or self._worker.done():
-            self._worker = asyncio.create_task(self._worker_loop(), name="harness-inbox")
+            # The dispatcher outlives the request that starts it.
+            self._worker = asyncio.create_task(self._worker_loop(), name="harness-inbox", context=Context())
 
     async def shutdown(self) -> None:
         if self._worker is None and not self._tasks:
@@ -220,18 +222,20 @@ class HarnessAgentInboxManager:
 
     async def _worker_loop(self) -> None:
         while True:
-            mid = await self._queue.get()
+            pending = await self._queue.get()
             try:
-                if mid is None:
+                if pending is None:
                     break
+                mid = pending[0]
                 msg = self._messages.get(mid)
                 if msg is None:
                     continue
-                task = asyncio.create_task(self._run_job(msg), name=f"harness-inbox-{mid}")
+                task = asyncio.create_task(self._run_job(msg), name=f"harness-inbox-{mid}", context=pending[1])
                 self._tasks[mid] = task
             except ASYNC_DEFENSIVE_OP_ERRORS:
                 logger.exception("inbox dispatch failed id=%s", mid)
             finally:
+                del pending
                 self._queue.task_done()
 
     async def _run_job(self, msg: InboxMessage) -> None:
