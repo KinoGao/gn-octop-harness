@@ -19,12 +19,22 @@ from pathlib import Path
 
 from octop_harness.backends.local_shell import (
     HarnessLocalShellBackend,
+    _powershell_command,
     decode_child_output,
 )
 
 
 def _backend(root: Path) -> HarnessLocalShellBackend:
     return HarnessLocalShellBackend(root_dir=root, virtual_mode=False)
+
+
+def test_powershell_calls_quoted_executable_with_call_operator() -> None:
+    argv = _powershell_command(
+        "powershell.exe",
+        '"C:\\Python\\python.exe" "C:\\work\\script.py"',
+    )
+
+    assert '\n& "C:\\Python\\python.exe" "C:\\work\\script.py"\n' in argv[-1]
 
 
 def test_decode_child_output_handles_missing_and_empty() -> None:

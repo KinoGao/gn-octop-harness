@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.11+gn.11] - 2026-12-19
+
+### 修复
+
+- 修复 Windows PowerShell 执行带引号的 Python 或其他可执行文件路径时缺少调用运算符的问题。
+
 ## [1.0.11+gn.10] - 2026-12-19
 
 ### 修复

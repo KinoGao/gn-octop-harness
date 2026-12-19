@@ -271,6 +271,16 @@ def _windows_powershell() -> str | None:
 def _powershell_command(shell: str, command: str) -> list[str]:
     # Windows PowerShell otherwise uses the console code page for redirected
     # output and reduces any native program failure to exit code 1.
+    # PowerShell requires the call operator when an executable path is quoted.
+    # Windows Python commands commonly use the cmd.exe form
+    # `"C:\\Python\\python.exe" "script.py"`.
+    command = re.sub(
+        r"^(\s*)(['\"])([^'\"\r\n]+\.(?:exe|com|bat|cmd|ps1|py))\2(?=\s|$)",
+        r"\1& \2\3\2",
+        command,
+        count=1,
+        flags=re.IGNORECASE,
+    )
     script = (
         "$ErrorActionPreference = 'Stop'\n"
         "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n"
