@@ -164,6 +164,22 @@ def _verification(request: ToolCallRequest, message: ToolMessage) -> bool:
     )
 
 
+def _delegated_verification(request: ToolCallRequest, update: Mapping[str, Any]) -> bool:
+    """Treat a delegated task as verified when its child produced read evidence."""
+    if request.tool_call["name"] != "task":
+        return False
+    child_observations = update.get("tool_observations")
+    parent_observations = request.state.get("tool_observations", {})
+    if not isinstance(child_observations, Mapping) or not isinstance(parent_observations, Mapping):
+        return False
+    for call_id, observation in child_observations.items():
+        if call_id in parent_observations or not isinstance(observation, Mapping):
+            continue
+        if observation.get("outcome") == "success" and observation.get("verification") is True:
+            return True
+    return False
+
+
 class TaskReliabilityMiddleware(AgentMiddleware[TaskReliabilityState, Any]):
     """Keep resumable progress, require observed verification, and bound failed calls.
 
@@ -367,6 +383,8 @@ class TaskReliabilityMiddleware(AgentMiddleware[TaskReliabilityState, Any]):
             "verification": _verification(request, message),
             "step": max((item["step"] for item in request.state.get("tool_observations", {}).values()), default=0) + 1,
         }
+        if isinstance(result, Command) and isinstance(result.update, Mapping):
+            observation["verification"] = observation["verification"] or _delegated_verification(request, result.update)
         update["tool_observations"] = {**update.get("tool_observations", {}), str(request.tool_call["id"]): observation}
         if isinstance(result, Command):
             return Command(update=update, goto=result.goto, resume=result.resume, graph=result.graph)

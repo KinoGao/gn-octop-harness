@@ -343,6 +343,37 @@ def test_existing_command_updates_and_readonly_artifact_are_preserved() -> None:
     assert state["tool_observations"]["remote"]["verification"] is True
 
 
+def test_delegated_task_inherits_successful_child_read_verification() -> None:
+    def task() -> Command[Any]:
+        return Command(
+            update={
+                "messages": [ToolMessage("child complete", tool_call_id="delegate")],
+                "tool_observations": {
+                    "child-read": {
+                        "tool": "read_file",
+                        "fingerprint": "child-read-fingerprint",
+                        "scope": "",
+                        "turn": "",
+                        "outcome": "success",
+                        "verification": True,
+                        "step": 1,
+                    }
+                },
+            }
+        )
+
+    agent = graph(
+        [
+            call("task", "delegate"),
+            checkpoint("done", status="completed", evidence=["delegate"]),
+            AIMessage(content="checked"),
+        ],
+        tools=[StructuredTool.from_function(task, name="task", description="delegate")],
+    )
+    state = invoke(agent)
+    assert state["tool_observations"]["delegate"]["verification"] is True
+
+
 def test_progress_survives_rebuild_and_message_compaction_without_cross_thread_leak(tmp_path: Any) -> None:
     config = {"configurable": {"thread_id": "one"}}
     path = str(tmp_path / "sessions.sqlite")
