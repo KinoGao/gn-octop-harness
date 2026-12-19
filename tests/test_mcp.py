@@ -405,6 +405,34 @@ class TestFilterToolsForMcpServers:
         )
         assert [t.name for t in filtered] == ["builtin", "github_search"]
 
+    def test_prefers_longest_server_prefix(self) -> None:
+        tools = [
+            _named_tool("docs_read"),
+            _named_tool("docs_team_read"),
+            _named_tool("builtin"),
+        ]
+        mcp_names = frozenset({"docs_read", "docs_team_read"})
+        server_names = frozenset({"docs", "docs_team"})
+
+        assert [
+            tool.name
+            for tool in filter_tools_for_mcp_servers(
+                tools,
+                mcp_tool_names=mcp_names,
+                server_names=server_names,
+                active_servers=["docs"],
+            )
+        ] == ["docs_read", "builtin"]
+        assert [
+            tool.name
+            for tool in filter_tools_for_mcp_servers(
+                tools,
+                mcp_tool_names=mcp_names,
+                server_names=server_names,
+                active_servers=["docs_team"],
+            )
+        ] == ["docs_team_read", "builtin"]
+
 
 class TestPrioritizeActiveMcpTools:
     def test_moves_active_mcp_after_builtins(self) -> None:

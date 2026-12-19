@@ -308,6 +308,12 @@ def readonly_mcp_tool_names(tools: list[Any]) -> frozenset[str]:
     return frozenset(_tool_name(t) for t in tools if _tool_name(t) and is_readonly_tool(t))
 
 
+def _matching_mcp_server(tool_name: str, server_names: list[str] | frozenset[str]) -> str | None:
+    """Return the most specific configured server prefix for a tool name."""
+    matches = (server for server in server_names if tool_name.startswith(f"{server}_"))
+    return max(matches, key=len, default=None)
+
+
 def prioritize_active_mcp_tools(
     tools: list[Any],
     *,
@@ -331,14 +337,11 @@ def prioritize_active_mcp_tools(
         if name not in mcp_tool_names:
             non_mcp.append(tool)
             continue
-        matched = False
-        for server in active_servers:
-            if name.startswith(f"{server}_"):
-                active_by_server[server].append(tool)
-                matched = True
-                break
-        if not matched:
+        server = _matching_mcp_server(name, active_servers)
+        if server is None:
             other_mcp.append(tool)
+        else:
+            active_by_server[server].append(tool)
 
     ordered_active: list[Any] = []
     for server in active_servers:
@@ -368,14 +371,14 @@ def filter_tools_for_mcp_servers(
     if not active_servers:
         return [t for t in tools if _tool_name(t) not in mcp_tool_names]
 
-    allowed_prefixes = tuple(f"{server}_" for server in active_servers)
     filtered: list[Any] = []
     for tool in tools:
         name = _tool_name(tool)
         if name not in mcp_tool_names:
             filtered.append(tool)
             continue
-        if any(name.startswith(prefix) for prefix in allowed_prefixes):
+        matched_server = _matching_mcp_server(name, server_names)
+        if matched_server in active_servers:
             filtered.append(tool)
     return filtered
 
